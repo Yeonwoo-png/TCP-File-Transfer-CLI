@@ -1,0 +1,10 @@
+# Out-of-source builds
+/build/
+/build-*/
+/cmake-build-*/
+
+# Local tooling and progress notes
+/.codex/
+/TASKS.md
+/.vscode/
+/.idea/
