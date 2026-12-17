@@ -6,5 +6,6 @@
 # Local tooling and progress notes
 /.codex/
 /TASKS.md
+/.scratch/
 /.vscode/
 /.idea/
