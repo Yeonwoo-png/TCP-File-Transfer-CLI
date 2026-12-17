@@ -1,0 +1,57 @@
+# TCP Transfer CLI · Architecture
+
+## Inherited design and accepted decisions
+
+Build a Linux C++20 interactive client and persistent TCP server with POSIX sockets, level-triggered epoll and a worker pool. Multiple connections may progress concurrently. Each connection processes one request at a time. No pipelining, multiplexing or resume. Use authenticated sessions for the networked release. [DECISIONS.md](DECISIONS.md) records the 17 refinements to this baseline.
+
+The first milestone is create-only upload, list and download. Use generated internal storage IDs, flat namespaces, immutable file content and SQLite as the authority for visibility. P3 starts with a private test namespace. Keep logical filenames separate from storage paths. A user-visible revision ID identifies a publication attempt. It is neither a socket identifier nor proof of authorization.
+
+### Ownership and progress
+
+| Owner | Responsibility |
+| --- | --- |
+| Event loop | Exclusively own connections, socket I/O, TLS state, request transitions and timeouts. Match the connection ID and operation ID before delivering results. |
+| Transfer | Retain two reusable payload buffers, ordered progress, digest state, staging resources, slot and any name reservation across pending work. A transfer can outlive its connection. |
+| Workers | Take one job at a time from a bounded FIFO under a mutex and condition variable. Release the lock before blocking work. Publish one terminal result per dispatched job. Never call client socket I/O or dereference a connection object. |
+| SQLite and object directory | Metadata controls visibility. Stage bytes privately, publish an immutable object, commit metadata, then acknowledge. Reconcile interrupted publications. |
+
+**Admission.** Share a configurable transfer limit across directions. Allocate two buffers on demand after reserving a slot. Reject excess transfers with SERVER_BUSY. For uploads, atomically reserve the namespace and filename before READY. Committed duplicates must leave the original untouched. Roll back partial setup. Hold reservations through finalization.
+
+**Backpressure.** Allow at most one outstanding disk job per transfer. Overlap disk work on one buffer with socket work on the other. Pause payload reads or disk read-ahead when no space remains. Retain unsent bytes. Never give a worker and the socket layer simultaneous mutable access to one buffer. A paused payload must still allow necessary TLS progress. Two buffers of size B for N slots cap payload capacity at 2 × B × N. Other allocations require separate limits.
+
+**Dispatch.** Reserve completion capacity before enqueue. On failure return the reservation and defer fairly. Publish results before signaling eventfd. Also signal a transition from a full work queue to one with space. Check both queues on wakeup. A stale result still requires cleanup and settlement exactly once. No resource can be reused while a worker still owns it.
+
+**Disconnect.** Before complete receipt, cancel safely. After all payload and digest bytes arrive, finish verification and any valid publication even without a socket. Verification must wait for outstanding writes. Keep cleanup scoped to the owning operation.
+
+## P2 · Storage contract
+
+**Approved · 17 December 2026**
+
+Assume one server process exclusively owns the store on a local Linux filesystem. Use SQLite WAL with synchronous FULL on each writing connection. An acknowledged upload should survive restart under the filesystem and device synchronization guarantees. A process kill alone cannot demonstrate power-loss durability.
+
+1. Reserve the name and prepare a unique temporary file beside the final object, in a server-controlled directory. Check known capacity constraints before READY. Handle later write failures even if the capacity check passed.
+2. Hash the payload incrementally in stream order. Finish and check every outstanding write before final verification. If any write failed, do not publish. Compare the completed SHA-256 digest with the trailer. On a match, synchronize the file and check close errors before proceeding.
+3. Rename to a generated immutable ID without replacement on the same filesystem. Synchronize the containing directory. Treat unsupported required semantics or sync failures as publication errors.
+4. Use a short SQLite transaction to record the namespace, unique logical name, candidate revision ID, storage ID, size and verified digest together. Enforce unique names at commit. Keep database write transactions out of the network transfer.
+5. Only after commit may the server report success. On ambiguous commit errors, reconcile against authoritative metadata before deleting objects. Do not release a name for reuse while its status is uncertain.
+
+**Recovery before accepting clients.** After SQLite recovery, remove abandoned staging files and reconcile generated objects against all revision references while no publishers are active. Preserve anything uncertain. Stop destructive cleanup on database errors. Treat missing referenced bytes as a storage fault. An orphan is preferable to a committed row pointing at missing content.
+
+**Downloads.** Pin one immutable object and its original size and verified upload digest. Send that stored digest as the trailer. A fresh checksum of damaged stored bytes would let the client accept corrupted content. The client hashes while receiving into a temporary file beside the requested local destination. Verify before publication. Default to refusing local overwrite. Never let a server-supplied name select an arbitrary local path.
+
+## P3 · Delivery order and tooling
+
+**Approved · 17 December 2026**
+
+Use CMake, CTest, nlohmann/json, OpenSSL and SQLite with C++20. Begin with in-memory tests. Use a loopback-only harness with synthetic data and a fixed test identity for the first integration pass. Keep test authentication isolated from the deployable binary. No plaintext fallback for a real token or remote endpoint.
+
+The target release uses TLS with verified server identity and administrator-provisioned tokens. Recheck authorization at request admission. Before network exposure, settle certificate trust, token verification and persistence, and resource and timeout settings. Keep the TLS state machine capable of retrying reads that need write readiness and vice versa.
+
+**Deferred commitments.** Later updates require the latest base, immutable parents and atomic comparison at commit. Further scope includes shared namespaces and multiple independently revocable tokens. For graceful identity revocation, persist denial at initiation, reject new work across sessions, let previously authorized work finish and close affected sessions. Clarify token versus identity scope before enabling that feature. No deletion, branching, automatic retry, resume or custom cryptography in the first milestone.
+
+## Targeted references
+
+- [Linux eventfd](https://man7.org/linux/man-pages/man2/eventfd.2.html) and [descriptor reuse](https://man7.org/linux/man-pages/man2/close.2.html)
+- [Linux fsync](https://man7.org/linux/man-pages/man2/fsync.2.html) and [rename without replacement](https://man7.org/linux/man-pages/man2/rename.2.html)
+- [SQLite synchronization modes](https://sqlite.org/pragma.html#pragma_synchronous) and [transaction rules](https://sqlite.org/lang_transaction.html)
+- [OpenSSL I/O retries](https://docs.openssl.org/3.5/man3/SSL_get_error/) and [hostname verification](https://docs.openssl.org/3.5/man3/SSL_set1_host/)
