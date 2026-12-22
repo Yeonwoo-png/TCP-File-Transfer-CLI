@@ -2,7 +2,7 @@
 
 ## Inherited design and accepted decisions
 
-Build a Linux C++20 interactive client and persistent TCP server with POSIX sockets, level-triggered epoll and a worker pool. Multiple connections may progress concurrently. Each connection processes one request at a time. No pipelining, multiplexing or resume. Use authenticated sessions for the networked release. [DECISIONS.md](DECISIONS.md) records the 17 refinements to this baseline.
+Build a Linux C++20 interactive client and persistent TCP server with POSIX sockets, level-triggered epoll and a worker pool. Multiple connections may progress concurrently. Each connection processes one request at a time. No pipelining, multiplexing or resume. Use authenticated sessions for the networked release. [DECISIONS.md](DECISIONS.md) records the 18 refinements to this baseline.
 
 The first milestone is create-only upload, list and download. Use generated internal storage IDs, flat namespaces, immutable file content and SQLite as the authority for visibility. P3 starts with a private test namespace. Keep logical filenames separate from storage paths. A user-visible revision ID identifies a publication attempt. It is neither a socket identifier nor proof of authorization.
 
@@ -22,6 +22,32 @@ The first milestone is create-only upload, list and download. Use generated inte
 **Dispatch.** Reserve completion capacity before enqueue. On failure return the reservation and defer fairly. Publish results before signaling eventfd. Also signal a transition from a full work queue to one with space. Check both queues on wakeup. A stale result still requires cleanup and settlement exactly once. No resource can be reused while a worker still owns it.
 
 **Disconnect.** Before complete receipt, cancel safely. After all payload and digest bytes arrive, finish verification and any valid publication even without a socket. Verification must wait for outstanding writes. Keep cleanup scoped to the owning operation.
+
+### Codec and connection phases
+
+The codec turns bytes into typed messages and back. `Decoder::feed` returns the bytes it consumed and exactly one outcome: more input needed, a `Message`, a `Rejected` frame with its type and a recoverable `RequestError`, a `Fatal` `FrameError`, or a clean end of input. `encode` takes a `Message` and applies the same schema rules as the decoder. `wire_code` names the ERROR code for each `RequestError`. JSON stays inside the codec.
+
+A `Conversation` records where one connection stands. Client and server run the same table, each with its own role. Each side calls `send` after `encode` succeeds and before writing the frame, `receive` for each decoded message and `receive_rejected` for each rejected frame. A peer frame with no entry closes the conversation. During a body, `body_left` and `body_part` say how many payload or digest bytes may move next. `advance_body` counts only bytes the socket actually accepted or delivered. The conversation owns no socket, buffer or file. The event loop owns it with the connection. Disk progress and digest state stay with the transfer.
+
+| Phase | Next frame or event | Then |
+| --- | --- | --- |
+| unauthenticated | Client AUTH | authenticating |
+| unauthenticated | Server rejects a malformed AUTH | rejecting_auth |
+| authenticating | Server empty SUCCESS, or ERROR | idle, or closed |
+| rejecting_auth | Server ERROR | closed |
+| idle | Client UPLOAD, DOWNLOAD, LIST or DISCONNECT | awaiting_upload_ready, awaiting_file_info, awaiting_list_result or closed |
+| idle | Server rejects a malformed request | rejecting |
+| rejecting | Server ERROR | idle |
+| awaiting_upload_ready | Server READY with a revision ID, or ERROR | upload_body, or idle |
+| upload_body | Last digest byte from the client | awaiting_upload_result |
+| awaiting_upload_result | Server SUCCESS with a revision ID, or ERROR | idle |
+| awaiting_file_info | Server FILE_INFO, or ERROR | download_offered, or idle |
+| download_offered | Client empty READY, or CANCEL | download_body, or awaiting_cancel_ack |
+| awaiting_cancel_ack | Server empty SUCCESS | idle |
+| download_body | Last digest byte from the server | idle |
+| awaiting_list_result | Server LIST_RESULT or ERROR | idle |
+
+Every other frame, including any frame during a body, breaks V1. A rejected frame is recoverable only as a new request at idle. Closing is the only way to cancel a pending upload or a body in progress, so `send` refuses CANCEL while an upload waits for READY. A conversation starts unauthenticated. A loopback harness that injects an identity uses `Conversation::authenticated`, which starts at idle. T3 connects this table to sockets. The server's configured file maximum stays in `Decoder` until server admission exists.
 
 ## P2 · Storage contract
 

@@ -1,6 +1,6 @@
 # TCP Transfer CLI · V1 wire contract
 
-**P1 approved · 17 December 2026.** This V1 contract specifies the wire values, schemas, error names and exchange endings for decisions 001–010 and 013.
+**P1 approved · 17 December 2026.** This V1 contract specifies the wire values, schemas, error names and exchange endings for decisions 001–010 and 013. **Amended · 21 December 2026** under decision 018. A field of the wrong JSON type is INVALID_REQUEST.
 
 ## Accepted boundaries
 
@@ -34,7 +34,7 @@ Numbers below are decimal. Each message has a UTF-8 JSON object. Use the two byt
 | 10 | ERROR | Server | code, optional human-readable message |
 | 11 | CANCEL | Client | Empty object while responding to FILE_INFO |
 
-**Data rules.** A filename is a single case-sensitive UTF-8 component of 1–255 bytes after JSON decoding. Reject dot, dot-dot, slash, backslash, NUL and control characters. Compare exact bytes without normalization. Derive the authorized namespace from the session. Treat revision IDs and cursors as opaque nonempty strings. Limit IDs to 128 encoded ASCII characters and cursors to 1,024 ASCII characters. Parse file_size as an exact nonnegative decimal integer with no fraction, exponent or floating conversion. Cap at the lesser of the configured maximum and 2⁶³ − 1 for SQLite integer storage. JSON strings are not numbers.
+**Data rules.** A filename is a single case-sensitive UTF-8 component of 1–255 bytes after JSON decoding. Reject dot, dot-dot, slash, backslash, NUL and control characters. Compare exact bytes without normalization. Derive the authorized namespace from the session. Treat revision IDs and cursors as opaque nonempty strings. Limit IDs to 128 encoded ASCII characters and cursors to 1,024 ASCII characters. Parse file_size as an exact nonnegative decimal integer with no fraction, exponent or floating conversion. Cap at the lesser of the configured maximum and 2⁶³ − 1 for SQLite integer storage. JSON strings are not numbers. A field of the wrong JSON type is INVALID_REQUEST, not INVALID_NAME or INVALID_CURSOR.
 
 **LIST.** Return authorized committed entries with filename, file_size and revision_id. Order by filename bytes. Resume strictly after the last returned name in the same authorized namespace. Limit each page to 100 entries and 65,536 total encoded JSON bytes including the cursor. Omit next_cursor only on the last page. Reauthorize each request. Under concurrent creates, entries inserted behind the cursor may require a fresh listing.
 

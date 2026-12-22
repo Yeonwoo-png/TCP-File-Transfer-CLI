@@ -1,6 +1,6 @@
 # TCP Transfer CLI — decision log
 
-Decisions 001–017 remain in force. On 17 December 2026 the owner approved [P1](PROTOCOL.md) and [P2–P3](ARCHITECTURE.md) with two clarifications. Decision 007 takes precedence over STORE_FAILED on any digest mismatch. Under decision 003, every pending write must complete successfully before final verification and publication.
+Decisions 001–018 remain in force. On 17 December 2026 the owner approved [P1](PROTOCOL.md) and [P2–P3](ARCHITECTURE.md) with two clarifications. Decision 007 takes precedence over STORE_FAILED on any digest mismatch. Under decision 003, every pending write must complete successfully before final verification and publication. On 21 December 2026 the owner approved decision 018, which changes the codec interface and the ERROR code for a field of the wrong JSON type. Frame bytes are unchanged.
 
 ## 001 · Create-only uploads in the first milestone
 
@@ -273,3 +273,29 @@ Before updating a live connection or sending a reply, the event loop must match 
 - Disconnect A while its job is active. Reuse the descriptor for B and deliver A's result. B receives no reply or state change from A's operation.
 - On the correct connection, inject a mismatched operation ID. The current operation remains untouched.
 - Close the connection after a complete upload but before verification finishes. A valid transfer can still commit and all resources are reclaimed once.
+
+## 018 · Typed messages and one connection table
+
+**Accepted · 21 December 2026**
+
+The codec exposes one C++ struct per V1 message, held in a `Message` variant, instead of raw JSON. The decoder returns exactly one outcome per call. A rejected frame keeps its message type. Fatal framing errors and recoverable request errors have separate types, and each request error maps to its wire ERROR code. A field of the wrong JSON type is INVALID_REQUEST, where a non-string filename or cursor was INVALID_NAME or INVALID_CURSOR. Frame layouts, schemas and every other error are unchanged.
+
+Both sides track the exchanges with one `Conversation` table, keyed by phase and sender. It replaces the upload-only gate. Body accounting advances only by bytes a socket actually accepted or delivered, so a short write or would-block counts nothing twice. [ARCHITECTURE.md](ARCHITECTURE.md#codec-and-connection-phases) lists the phases.
+
+**Reasoning.** With raw JSON, every client and server handler would extract fields by name and trust that validation ran earlier. The upload gate returned one boolean for both a recoverable ERROR and a protocol violation, and it discarded the revision ID that decision 004 requires the client to keep. Counting bytes when they were handed out, before the socket wrote them, left exact-once accounting to the caller.
+
+**Tradeoff.** The configured file maximum stays in the decoder until T3 adds server admission. The table closes the connection in cases the wire contract leaves open, listed below.
+
+**Acceptance criteria**
+
+- Decode and re-encode a fixed corpus with the previous codec and this one. Results match except that a non-string filename or cursor is INVALID_REQUEST instead of INVALID_NAME or INVALID_CURSOR.
+- An ERROR before upload READY returns both sides to idle. A SUCCESS, an empty READY or a malformed READY closes the client.
+- CANCEL cannot be sent while an upload waits for READY. No body byte moves before READY, even for an empty file.
+- A short write advances the body only by the bytes written. The payload and digest are counted separately.
+
+**Approved defaults · 21 December 2026.** The owner approved these four cases, which the wire contract left open.
+
+- A malformed frame outside idle, such as READY or CANCEL after FILE_INFO, closes the connection. The alternative is ERROR, which is unsafe after READY because the peer may already expect raw bytes.
+- A request other than AUTH before authentication closes the connection.
+- A malformed AUTH receives ERROR and then the server closes, as for failed authentication.
+- The conversation checks that upload SUCCESS carries a revision ID. The client keeps the revision ID from READY and compares it with the one in SUCCESS. A mismatch closes the connection and reports the publication outcome as unknown, as in decision 004. The client never retries the upload automatically. T3 implements this comparison in the client.

@@ -2,14 +2,16 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
+#include <initializer_list>
 #include <utility>
-#include <vector>
+
+#include <nlohmann/json.hpp>
 
 namespace tcli {
 namespace {
 
 using Json = nlohmann::ordered_json;
+using Parsed = std::variant<Message, RequestError>;
 
 constexpr std::string_view magic = "TCLI";
 constexpr char protocol_version = 1;
@@ -17,6 +19,7 @@ constexpr std::size_t header_size = 12;
 constexpr std::size_t version_offset = 4;
 constexpr std::size_t type_offset = 5;
 constexpr std::size_t flags_offset = 6;
+constexpr std::size_t flags_size = 2;
 constexpr std::size_t length_offset = 8;
 
 constexpr std::size_t metadata_limit = 65'536;
@@ -25,18 +28,41 @@ constexpr std::size_t revision_id_limit = 128;
 constexpr std::size_t cursor_limit = 1'024;
 constexpr std::size_t page_limit = 100;
 
-std::string_view string_field(const Json& object, const char* key) {
-    const auto field = object.find(key);
-    if (field == object.end() || !field->is_string()) {
-        return {};
+bool keys_are(const Json& fields, std::initializer_list<const char*> required,
+              std::initializer_list<const char*> optional = {}) {
+    for (const char* key : required) {
+        if (!fields.contains(key)) {
+            return false;
+        }
     }
-    return field->get_ref<const std::string&>();
+    for (const auto& item : fields.items()) {
+        const auto listed = [&](const char* key) { return item.key() == key; };
+        if (std::ranges::none_of(required, listed) && std::ranges::none_of(optional, listed)) {
+            return false;
+        }
+    }
+    return true;
 }
 
-bool valid_ascii_field(const Json& fields, const char* key, std::size_t limit) {
-    const auto value = string_field(fields, key);
+std::optional<std::string> string_field(const Json& fields, const char* key) {
+    const auto field = fields.find(key);
+    if (field == fields.end() || !field->is_string()) {
+        return std::nullopt;
+    }
+    return field->get<std::string>();
+}
+
+bool valid_ascii(std::string_view value, std::size_t limit) {
     return !value.empty() && value.size() <= limit &&
            std::ranges::all_of(value, [](unsigned char byte) { return byte < 128; });
+}
+
+bool valid_optional_id(const Json& fields, const char* key) {
+    if (!fields.contains(key)) {
+        return true;
+    }
+    const auto id = string_field(fields, key);
+    return id && valid_ascii(*id, revision_id_limit);
 }
 
 bool valid_filename(std::string_view name) {
@@ -57,172 +83,176 @@ bool valid_filename(std::string_view name) {
     return true;
 }
 
-Error validate_file_fields(const Json& file, std::uint64_t max_file_size) {
-    if (!file.contains("filename") || !file.contains("file_size")) {
-        return Error::invalid_request;
+std::optional<RequestError> check_file_fields(const Json& file, std::uint64_t max_file_size) {
+    const auto name = string_field(file, "filename");
+    if (!name) {
+        return RequestError::invalid_request;
     }
-    if (!valid_filename(string_field(file, "filename"))) {
-        return Error::invalid_name;
+    if (!valid_filename(*name)) {
+        return RequestError::invalid_name;
     }
 
+    // The parser stores -0, a fraction, an exponent or an out-of-range integer as a
+    // signed or floating-point number, so only an exact nonnegative integer is unsigned.
     const auto& size = file.at("file_size");
-    if (!size.is_number_integer() ||
-        (!size.is_number_unsigned() && size.get<std::int64_t>() < 0)) {
-        return Error::invalid_request;
+    if (!size.is_number_unsigned()) {
+        return RequestError::invalid_request;
     }
     const auto bytes = size.get<std::uint64_t>();
     if (bytes > INT64_MAX || bytes > max_file_size) {
-        return Error::too_large;
+        return RequestError::too_large;
     }
-    return Error::none;
+    return std::nullopt;
 }
 
-// FILE_INFO and each LIST_RESULT entry add a revision ID to the two UPLOAD fields.
-Error validate_file_info(const Json& file, std::uint64_t max_file_size) {
-    if (!file.is_object() || file.size() != 3 ||
-        !valid_ascii_field(file, "revision_id", revision_id_limit)) {
-        return Error::invalid_request;
+std::variant<FileInfo, RequestError> parse_file_info(const Json& file, std::uint64_t max_file_size) {
+    if (!file.is_object() || !keys_are(file, {"filename", "file_size", "revision_id"})) {
+        return RequestError::invalid_request;
     }
-    return validate_file_fields(file, max_file_size);
+    const auto revision_id = string_field(file, "revision_id");
+    if (!revision_id || !valid_ascii(*revision_id, revision_id_limit)) {
+        return RequestError::invalid_request;
+    }
+    if (const auto error = check_file_fields(file, max_file_size)) {
+        return *error;
+    }
+    return FileInfo{*string_field(file, "filename"), file.at("file_size").get<std::uint64_t>(),
+                    *revision_id};
 }
 
-Error validate_list_request(const Json& fields) {
-    if (fields.empty()) {
-        return Error::none;
+Parsed parse_list_request(const Json& fields) {
+    if (!keys_are(fields, {}, {"cursor"})) {
+        return RequestError::invalid_request;
     }
-    if (fields.size() != 1 || !fields.contains("cursor")) {
-        return Error::invalid_request;
+    if (!fields.contains("cursor")) {
+        return List{};
     }
-    return valid_ascii_field(fields, "cursor", cursor_limit) ? Error::none : Error::invalid_cursor;
+    const auto cursor = string_field(fields, "cursor");
+    if (!cursor) {
+        return RequestError::invalid_request;
+    }
+    if (!valid_ascii(*cursor, cursor_limit)) {
+        return RequestError::invalid_cursor;
+    }
+    return List{*cursor};
 }
 
-Error validate_list_result(const Json& page, std::uint64_t max_file_size) {
-    const bool has_cursor = page.contains("next_cursor");
-    if (!page.contains("entries") || page.size() != (has_cursor ? 2u : 1u)) {
-        return Error::invalid_request;
+Parsed parse_list_result(const Json& page, std::uint64_t max_file_size) {
+    if (!keys_are(page, {"entries"}, {"next_cursor"})) {
+        return RequestError::invalid_request;
     }
-    if (has_cursor && !valid_ascii_field(page, "next_cursor", cursor_limit)) {
-        return Error::invalid_cursor;
+    ListResult result;
+    if (page.contains("next_cursor")) {
+        result.next_cursor = string_field(page, "next_cursor");
+        if (!result.next_cursor) {
+            return RequestError::invalid_request;
+        }
+        if (!valid_ascii(*result.next_cursor, cursor_limit)) {
+            return RequestError::invalid_cursor;
+        }
     }
 
     const auto& entries = page.at("entries");
     if (!entries.is_array() || entries.size() > page_limit) {
-        return Error::invalid_request;
+        return RequestError::invalid_request;
     }
-    std::string_view previous_name;
     for (const auto& entry : entries) {
-        const auto error = validate_file_info(entry, max_file_size);
-        if (error != Error::none) {
-            return error;
+        auto file = parse_file_info(entry, max_file_size);
+        if (const auto* error = std::get_if<RequestError>(&file)) {
+            return *error;
         }
-        const auto name = string_field(entry, "filename");
-        if (name <= previous_name) {
-            return Error::invalid_request;
+        auto& info = std::get<FileInfo>(file);
+        if (!result.entries.empty() && info.filename <= result.entries.back().filename) {
+            return RequestError::invalid_request;
         }
-        previous_name = name;
+        result.entries.push_back(std::move(info));
     }
-    return Error::none;
+    return result;
 }
 
-Error validate_error_reply(const Json& fields) {
-    const bool has_message = fields.contains("message");
+Parsed parse_error_reply(const Json& fields) {
     const auto code = string_field(fields, "code");
-    if (fields.size() != (has_message ? 2u : 1u) || code.empty() ||
-        (has_message && !fields.at("message").is_string())) {
-        return Error::invalid_request;
+    const auto message = string_field(fields, "message");
+    if (!keys_are(fields, {"code"}, {"message"}) || !code || code->empty() ||
+        (fields.contains("message") && !message)) {
+        return RequestError::invalid_request;
     }
-    if (code.size() > metadata_limit || string_field(fields, "message").size() > metadata_limit) {
-        return Error::metadata_too_large;
-    }
-    return Error::none;
+    return ErrorReply{*code, message};
 }
 
-Error validate(const Control& control, std::uint64_t max_file_size) {
-    const auto& fields = control.metadata;
+Parsed parse_message(MessageType type, const Json& fields, std::uint64_t max_file_size) {
     if (!fields.is_object()) {
-        return Error::invalid_request;
+        return RequestError::invalid_request;
     }
 
-    switch (control.type) {
+    switch (type) {
     case MessageType::auth: {
         const auto token = string_field(fields, "token");
-        if (fields.size() != 1 || token.empty()) {
-            return Error::invalid_request;
+        if (!keys_are(fields, {"token"}) || !token || token->empty()) {
+            return RequestError::invalid_request;
         }
-        return token.size() > metadata_limit ? Error::metadata_too_large : Error::none;
+        return Auth{*token};
     }
     case MessageType::upload:
-        if (fields.size() != 2) {
-            return Error::invalid_request;
+        if (!keys_are(fields, {"filename", "file_size"})) {
+            return RequestError::invalid_request;
         }
-        return validate_file_fields(fields, max_file_size);
-    case MessageType::download:
-        if (fields.size() != 1 || !fields.contains("filename")) {
-            return Error::invalid_request;
+        if (const auto error = check_file_fields(fields, max_file_size)) {
+            return *error;
         }
-        return valid_filename(string_field(fields, "filename")) ? Error::none : Error::invalid_name;
+        return Upload{*string_field(fields, "filename"), fields.at("file_size").get<std::uint64_t>()};
+    case MessageType::download: {
+        const auto name = string_field(fields, "filename");
+        if (!keys_are(fields, {"filename"}) || !name) {
+            return RequestError::invalid_request;
+        }
+        if (!valid_filename(*name)) {
+            return RequestError::invalid_name;
+        }
+        return Download{*name};
+    }
     case MessageType::list:
-        return validate_list_request(fields);
+        return parse_list_request(fields);
     case MessageType::disconnect:
+        if (!fields.empty()) {
+            return RequestError::invalid_request;
+        }
+        return Disconnect{};
     case MessageType::cancel:
-        return fields.empty() ? Error::none : Error::invalid_request;
+        if (!fields.empty()) {
+            return RequestError::invalid_request;
+        }
+        return Cancel{};
     case MessageType::ready:
+        if (!keys_are(fields, {}, {"revision_id"}) || !valid_optional_id(fields, "revision_id")) {
+            return RequestError::invalid_request;
+        }
+        return Ready{string_field(fields, "revision_id")};
     case MessageType::success:
-        if (fields.empty()) {
-            return Error::none;
+        if (!keys_are(fields, {}, {"revision_id"}) || !valid_optional_id(fields, "revision_id")) {
+            return RequestError::invalid_request;
         }
-        if (fields.size() != 1 || !valid_ascii_field(fields, "revision_id", revision_id_limit)) {
-            return Error::invalid_request;
+        return Success{string_field(fields, "revision_id")};
+    case MessageType::file_info: {
+        auto file = parse_file_info(fields, max_file_size);
+        if (const auto* error = std::get_if<RequestError>(&file)) {
+            return *error;
         }
-        return Error::none;
-    case MessageType::file_info:
-        return validate_file_info(fields, max_file_size);
+        return std::get<FileInfo>(std::move(file));
+    }
     case MessageType::list_result:
-        return validate_list_result(fields, max_file_size);
+        return parse_list_result(fields, max_file_size);
     case MessageType::error:
-        return validate_error_reply(fields);
+        return parse_error_reply(fields);
     }
-    return Error::unknown_type;
+    return RequestError::invalid_request;
 }
 
-// V1's only number is file_size. Check it before JSON parsing can normalize
-// -0 or convert an overflowing integer to floating point.
-bool valid_integer_tokens(std::string_view input) {
-    bool in_string = false;
-    while (!input.empty()) {
-        const char current = input.front();
-        if (!in_string && current >= '0' && current <= '9') {
-            std::uint64_t number;
-            const auto* end = input.data() + input.size();
-            const auto [next, error] = std::from_chars(input.data(), end, number);
-            if (error != std::errc{}) {
-                return false;
-            }
-            input.remove_prefix(static_cast<std::size_t>(next - input.data()));
-            if (input.starts_with('.') || input.starts_with('e') || input.starts_with('E')) {
-                return false;
-            }
-            continue;
-        }
-
-        input.remove_prefix(1);
-        if (in_string && current == '\\' && !input.empty()) {
-            input.remove_prefix(1);
-        } else if (current == '"') {
-            in_string = !in_string;
-        } else if (!in_string && current == '-') {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json parse_metadata(std::string_view bytes) {
-    if (bytes.find('\0') != bytes.npos || !valid_integer_tokens(bytes)) {
-        return nullptr;
+std::optional<Json> parse_metadata(std::string_view bytes) {
+    if (bytes.find('\0') != bytes.npos) {
+        return std::nullopt;
     }
 
-    // LIST_RESULT -> entries array -> file object is the deepest V1 layout.
     constexpr std::size_t max_depth = 3;
     constexpr std::size_t max_fields = 3;
     using Event = Json::parse_event_t;
@@ -231,6 +261,9 @@ Json parse_metadata(std::string_view bytes) {
     auto check_structure = [&](int depth, Event event, Json& value) {
         const auto level = static_cast<std::size_t>(depth);
         if ((event == Event::object_start || event == Event::array_start) && level >= max_depth) {
+            throw InvalidMetadata{};
+        }
+        if (event == Event::value && value.is_number() && !value.is_number_unsigned()) {
             throw InvalidMetadata{};
         }
         if (event == Event::object_start) {
@@ -248,32 +281,64 @@ Json parse_metadata(std::string_view bytes) {
     };
 
     try {
-        return Json::parse(bytes, check_structure, false);
+        auto json = Json::parse(bytes, check_structure, false);
+        if (json.is_discarded()) {
+            return std::nullopt;
+        }
+        return json;
     } catch (const InvalidMetadata&) {
-        return nullptr;
+        return std::nullopt;
     }
 }
 
-Error read_header(std::string_view header, std::size_t& metadata_size) {
-    if (!header.starts_with(magic)) {
-        return Error::bad_magic;
+void put_optional(Json& fields, const char* key, const std::optional<std::string>& value) {
+    if (value) {
+        fields[key] = *value;
     }
-    if (header[version_offset] != protocol_version) {
-        return Error::bad_version;
-    }
-    const auto type = static_cast<MessageType>(header[type_offset]);
-    if (type < MessageType::auth || type > MessageType::cancel) {
-        return Error::unknown_type;
-    }
-    if (header[flags_offset] != 0 || header[flags_offset + 1] != 0) {
-        return Error::bad_flags;
-    }
+}
 
-    metadata_size = 0;
-    for (char byte : header.substr(length_offset)) {
-        metadata_size = (metadata_size << 8) | static_cast<unsigned char>(byte);
+Json fields_of(const Auth& m) { return {{"token", m.token}}; }
+Json fields_of(const Upload& m) { return {{"filename", m.filename}, {"file_size", m.file_size}}; }
+Json fields_of(const Download& m) { return {{"filename", m.filename}}; }
+Json fields_of(const Disconnect&) { return Json::object(); }
+Json fields_of(const Cancel&) { return Json::object(); }
+
+Json fields_of(const FileInfo& m) {
+    return {{"filename", m.filename}, {"file_size", m.file_size}, {"revision_id", m.revision_id}};
+}
+
+Json fields_of(const List& m) {
+    auto fields = Json::object();
+    put_optional(fields, "cursor", m.cursor);
+    return fields;
+}
+
+Json fields_of(const Ready& m) {
+    auto fields = Json::object();
+    put_optional(fields, "revision_id", m.revision_id);
+    return fields;
+}
+
+Json fields_of(const Success& m) {
+    auto fields = Json::object();
+    put_optional(fields, "revision_id", m.revision_id);
+    return fields;
+}
+
+Json fields_of(const ListResult& m) {
+    auto entries = Json::array();
+    for (const auto& entry : m.entries) {
+        entries.push_back(fields_of(entry));
     }
-    return metadata_size > metadata_limit ? Error::metadata_too_large : Error::none;
+    Json fields = {{"entries", std::move(entries)}};
+    put_optional(fields, "next_cursor", m.next_cursor);
+    return fields;
+}
+
+Json fields_of(const ErrorReply& m) {
+    Json fields = {{"code", m.code}};
+    put_optional(fields, "message", m.message);
+    return fields;
 }
 
 std::size_t fill_buffer(std::string& buffer, std::size_t target_size, std::string_view bytes) {
@@ -284,104 +349,127 @@ std::size_t fill_buffer(std::string& buffer, std::size_t target_size, std::strin
 
 } // namespace
 
-std::variant<std::string, Error> encode(const Control& control, std::uint64_t max_file_size) {
-    const auto error = validate(control, max_file_size);
-    if (error != Error::none) {
-        return error;
+MessageType type_of(const Message& message) {
+    return static_cast<MessageType>(message.index() + 1);
+}
+
+std::string_view wire_code(RequestError error) {
+    switch (error) {
+    case RequestError::invalid_request:
+        return "INVALID_REQUEST";
+    case RequestError::invalid_name:
+        return "INVALID_NAME";
+    case RequestError::invalid_cursor:
+        return "INVALID_CURSOR";
+    case RequestError::too_large:
+        return "TOO_LARGE";
+    }
+    return "INVALID_REQUEST";
+}
+
+std::variant<std::string, RequestError, FrameError> encode(const Message& message) {
+    const auto type = type_of(message);
+    const auto fields = std::visit([](const auto& m) { return fields_of(m); }, message);
+
+    const auto parsed = parse_message(type, fields, INT64_MAX);
+    if (const auto* error = std::get_if<RequestError>(&parsed)) {
+        return *error;
     }
 
     try {
-        const auto metadata = control.metadata.dump();
+        const auto metadata = fields.dump();
         if (metadata.size() > metadata_limit) {
-            return Error::metadata_too_large;
+            return FrameError::metadata_too_large;
         }
 
         std::string frame(magic);
         frame.push_back(protocol_version);
-        frame.push_back(static_cast<char>(control.type));
-        frame.append(2, '\0'); // V1 flags
+        frame.push_back(static_cast<char>(type));
+        frame.append(flags_size, '\0');
         for (int shift : {24, 16, 8, 0}) {
             frame.push_back(static_cast<char>((metadata.size() >> shift) & 0xff));
         }
         frame.append(metadata);
         return frame;
     } catch (const Json::exception&) {
-        return Error::invalid_request; // Invalid UTF-8 in a caller-supplied string.
+        return RequestError::invalid_request; // Invalid UTF-8 in a caller-supplied string.
     }
+}
+
+std::variant<Decoder::Header, FrameError> Decoder::read_header(std::string_view bytes) {
+    if (!bytes.starts_with(magic)) {
+        return FrameError::bad_magic;
+    }
+    if (bytes[version_offset] != protocol_version) {
+        return FrameError::bad_version;
+    }
+    const auto type = static_cast<MessageType>(bytes[type_offset]);
+    if (type < MessageType::auth || type > MessageType::cancel) {
+        return FrameError::unknown_type;
+    }
+    if (bytes[flags_offset] != 0 || bytes[flags_offset + 1] != 0) {
+        return FrameError::bad_flags;
+    }
+
+    std::size_t metadata_size = 0;
+    for (char byte : bytes.substr(length_offset)) {
+        metadata_size = (metadata_size << 8) | static_cast<unsigned char>(byte);
+    }
+    if (metadata_size > metadata_limit) {
+        return FrameError::metadata_too_large;
+    }
+    return Header{type, metadata_size};
 }
 
 DecodeResult Decoder::incomplete(std::size_t consumed, bool eof) {
     if (!eof) {
-        return {consumed, Status::need_more};
+        return {consumed, NeedMore{}};
     }
-    if (header_.empty()) {
-        return {0, Status::clean_eof};
+    if (header_bytes_.empty()) {
+        return {0, CleanEof{}};
     }
-    fatal_error_ = Error::truncated;
-    return {consumed, Status::fatal, fatal_error_};
+    fatal_ = FrameError::truncated;
+    return {consumed, Fatal{*fatal_}};
 }
 
 DecodeResult Decoder::feed(std::string_view bytes, bool eof) {
-    if (fatal_error_ != Error::none) {
-        return {0, Status::fatal, fatal_error_};
+    if (fatal_) {
+        return {0, Fatal{*fatal_}};
     }
 
     std::size_t consumed = 0;
-    if (header_.size() < header_size) {
-        consumed = fill_buffer(header_, header_size, bytes);
-        if (header_.size() < header_size) {
+    if (!header_) {
+        consumed = fill_buffer(header_bytes_, header_size, bytes);
+        if (header_bytes_.size() < header_size) {
             return incomplete(consumed, eof);
         }
-        fatal_error_ = read_header(header_, metadata_size_);
-        if (fatal_error_ != Error::none) {
-            return {consumed, Status::fatal, fatal_error_};
+        auto header = read_header(header_bytes_);
+        if (const auto* error = std::get_if<FrameError>(&header)) {
+            fatal_ = *error;
+            return {consumed, Fatal{*error}};
         }
-        metadata_.reserve(metadata_size_);
+        header_ = std::get<Header>(header);
+        metadata_.reserve(header_->metadata_size);
     }
 
-    consumed += fill_buffer(metadata_, metadata_size_, bytes.substr(consumed));
-    if (metadata_.size() < metadata_size_) {
+    consumed += fill_buffer(metadata_, header_->metadata_size, bytes.substr(consumed));
+    if (metadata_.size() < header_->metadata_size) {
         return incomplete(consumed, eof);
     }
 
-    // We know where the next frame starts even if this frame's metadata is invalid.
-    Control control{static_cast<MessageType>(header_[type_offset]), parse_metadata(metadata_)};
-    header_.clear();
+    const auto type = header_->type;
+    Parsed parsed = RequestError::invalid_request;
+    if (const auto json = parse_metadata(metadata_)) {
+        parsed = parse_message(type, *json, max_file_size_);
+    }
+    header_bytes_.clear();
+    header_.reset();
     metadata_.clear();
 
-    const auto error = validate(control, max_file_size_);
-    if (error != Error::none) {
-        return {consumed, Status::rejected, error};
+    if (const auto* error = std::get_if<RequestError>(&parsed)) {
+        return {consumed, Rejected{type, *error}};
     }
-    return {consumed, Status::complete, Error::none, std::move(control)};
-}
-
-bool UploadGate::on_reply(const Control& reply) {
-    if (state_ != State::waiting || reply.type != MessageType::ready ||
-        reply.metadata.empty() || validate(reply, INT64_MAX) != Error::none) {
-        state_ = State::stopped;
-        return false;
-    }
-    state_ = State::ready;
-    return true;
-}
-
-std::size_t UploadGate::take_payload(std::size_t available) {
-    if (state_ != State::ready) {
-        return 0;
-    }
-    const auto count = std::min<std::uint64_t>(available, payload_left_);
-    payload_left_ -= count;
-    return static_cast<std::size_t>(count);
-}
-
-std::size_t UploadGate::take_trailer(std::size_t available) {
-    if (state_ != State::ready || payload_left_ != 0) {
-        return 0;
-    }
-    const auto count = std::min(available, trailer_left_);
-    trailer_left_ -= count;
-    return count;
+    return {consumed, std::get<Message>(std::move(parsed))};
 }
 
 } // namespace tcli
