@@ -58,7 +58,7 @@ target_link_libraries(tcli_server PUBLIC tcli_store Threads::Threads)
 
 add_executable(tcli apps/tcli.cpp apps/connect.cpp)
 target_link_libraries(tcli PRIVATE tcli_client tcli_tls Threads::Threads)
-add_executable(tcli-server apps/tcli_server.cpp)
+add_executable(tcli-server apps/tcli_server.cpp apps/failure_log.cpp)
 target_link_libraries(tcli-server PRIVATE tcli_server tcli_auth tcli_tls)
 
 add_executable(tcli-bench EXCLUDE_FROM_ALL tools/tcli_bench.cpp apps/connect.cpp)
@@ -70,6 +70,12 @@ if(BUILD_TESTING)
         target_link_libraries(${name} PRIVATE tcli_protocol)
         add_test(NAME ${name} COMMAND ${name})
     endforeach()
+
+    add_executable(failure_log_tests tests/failure_log_tests.cpp apps/failure_log.cpp)
+    target_compile_features(failure_log_tests PRIVATE cxx_std_20)
+    target_link_libraries(failure_log_tests PRIVATE Threads::Threads)
+    add_test(NAME failure_log_tests COMMAND failure_log_tests)
+    set_tests_properties(failure_log_tests PROPERTIES TIMEOUT 60)
 
     add_executable(workers_tests tests/workers_tests.cpp)
     target_link_libraries(workers_tests PRIVATE tcli_server)

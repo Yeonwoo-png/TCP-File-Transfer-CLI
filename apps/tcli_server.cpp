@@ -1,4 +1,6 @@
 // The server, and the administration of its users.
+#include "failure_log.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -47,8 +49,10 @@ constexpr std::string_view usage =
     "  --port PORT                 7443, or 0 for any free port\n"
     "  --max-file-size BYTES       10737418240\n"
     "  --transfers N               16\n"
+    "  --transfers-per-user N      8\n"
     "  --workers N                 4\n"
     "  --connections N             256\n"
+    "  --connections-per-address N 32, in IPv6 for each /64 network\n"
     "  --buffer-size BYTES         65536, two for each transfer\n"
     "  --login-timeout SECONDS     10\n"
     "  --idle-timeout SECONDS      300\n"
@@ -212,6 +216,8 @@ int serve(Arguments& arguments) {
     arguments.take_number("--max-file-size", limits.max_file_size,
                           std::numeric_limits<std::int64_t>::max());
     arguments.take_number("--transfers", limits.transfers, many);
+    arguments.take_number("--transfers-per-user", limits.transfers_per_user, many);
+    arguments.take_number("--connections-per-address", limits.connections_per_address, many);
     arguments.take_number("--workers", limits.workers, 1'024);
     arguments.take_number("--connections", limits.connections, many);
     arguments.take_number("--buffer-size", limits.buffer_size, std::uint64_t{1} << 30);
@@ -237,13 +243,15 @@ int serve(Arguments& arguments) {
 
     const TlsServer tls(certificate, key);
     create_data_directory(data);
-    AuthStore users(data / "auth.db");
-    Store store(data / "store");
+    FailureLog failures(STDERR_FILENO);
+    const Log log = [&failures](std::string_view line) { failures.write(line); };
+    AuthStore users(data / "auth.db", log);
+    Store store(data / "store", {.after_step = {}, .log = log});
     auto listener = listen_on(address, port);
     const int bound = port_of(listener);
     Server server(
-        listener.release(), [&tls](int socket) { return tls.accept(socket); }, users, store,
-        limits);
+        listener.release(), [&tls](int socket) { return tls.accept(socket); }, users, store, limits,
+        log);
 
     running = &server;
     struct sigaction action{};

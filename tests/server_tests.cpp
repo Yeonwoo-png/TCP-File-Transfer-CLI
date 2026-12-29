@@ -1,6 +1,8 @@
 #include "check.hpp"
 #include "loopback.hpp"
 
+#include "../src/peer_address.hpp"
+
 #include <tcli/sha256.hpp>
 
 #include <array>
@@ -10,11 +12,14 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sqlite3.h>
@@ -694,6 +699,159 @@ void a_full_server_answers_busy() {
     (void)other.start_upload("b", 1);
 }
 
+void one_user_cannot_take_every_slot() {
+    LoopbackOptions options;
+    options.limits.transfers = 3;
+    options.limits.transfers_per_user = 1;
+    Loopback server(std::move(options));
+    Raw holder(server, "alice"), second(server, "alice"), other(server, "bob");
+    (void)holder.start_upload("a", 3);
+    CHECK(second.ask(Upload{"b", 1}) == error("SERVER_BUSY"));
+    CHECK(second.ask(Download{"b"}) == error("SERVER_BUSY"));
+    (void)other.start_upload("a", 3);
+    holder.close();
+    server.await([](const ServerStats& now) { return now.transfers == 1; });
+    (void)second.start_upload("b", 1);
+}
+
+// Otherwise one user could hold every slot by disconnecting while uploads are finalized.
+void a_transfer_counts_until_its_slot_is_free() {
+    Gate finalizing;
+    finalizing.close();
+    LoopbackOptions options;
+    options.limits.transfers_per_user = 1;
+    options.hooks.after_step = [&](PublishStep step) {
+        if (step == PublishStep::file_synced) {
+            finalizing.pass();
+        }
+    };
+    Loopback server(std::move(options));
+    Raw gone(server, "alice"), next(server, "alice");
+    (void)gone.start_upload("a", 3);
+    gone.write("abc" + digest_of("abc"));
+    finalizing.await_arrivals(1);
+    gone.close();
+    server.await([](const ServerStats& now) { return now.connections == 1; });
+    CHECK(next.ask(Upload{"b", 1}) == error("SERVER_BUSY"));
+    finalizing.open();
+    server.await([](const ServerStats& now) { return now.transfers == 0; });
+    (void)next.start_upload("b", 1);
+}
+
+int connect_from(const Loopback& server, const char* source) {
+    const int socket = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(socket >= 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    CHECK(inet_pton(AF_INET, source, &address.sin_addr) == 1);
+    CHECK(::bind(socket, reinterpret_cast<const sockaddr*>(&address), sizeof address) == 0);
+    server.connect_with(socket);
+    return socket;
+}
+
+bool is_closed(int socket) {
+    pollfd watched{socket, POLLIN, 0};
+    char byte;
+    return poll(&watched, 1, 5'000) == 1 && ::recv(socket, &byte, 1, 0) <= 0;
+}
+
+void one_address_cannot_take_every_connection() {
+    LoopbackOptions options;
+    options.limits.connections_per_address = 2;
+    Loopback server(std::move(options));
+    const int first = connect_from(server, "127.0.0.2");
+    const int second = connect_from(server, "127.0.0.2");
+    server.await([](const ServerStats& now) { return now.connections == 2; });
+    const int third = connect_from(server, "127.0.0.2");
+    CHECK(is_closed(third));
+    CHECK(server.server().stats().connections == 2);
+    CHECK(Raw(server, "alice").ask(List{}) == Message{ListResult{}}); // From 127.0.0.1.
+    ::close(first);
+    server.await([](const ServerStats& now) { return now.connections == 1; });
+    const int fourth = connect_from(server, "127.0.0.2");
+    server.await([](const ServerStats& now) { return now.connections == 2; });
+    for (const int socket : {second, third, fourth}) {
+        ::close(socket);
+    }
+}
+
+std::string key_of(const char* text) {
+    sockaddr_storage address{};
+    auto& four = reinterpret_cast<sockaddr_in&>(address);
+    auto& six = reinterpret_cast<sockaddr_in6&>(address);
+    if (inet_pton(AF_INET, text, &four.sin_addr) == 1) {
+        address.ss_family = AF_INET;
+    } else {
+        CHECK(inet_pton(AF_INET6, text, &six.sin6_addr) == 1);
+        address.ss_family = AF_INET6;
+    }
+    return peer_key(address);
+}
+
+void addresses_are_grouped_by_who_controls_them() {
+    CHECK(key_of("192.0.2.1") != key_of("192.0.2.2"));
+    CHECK(key_of("::ffff:192.0.2.1") == key_of("192.0.2.1"));
+    CHECK(key_of("::ffff:192.0.2.1") != key_of("::ffff:192.0.2.2"));
+    CHECK(key_of("2001:db8:0:1::1") == key_of("2001:db8:0:1:ffff::2"));
+    CHECK(key_of("2001:db8:0:1::1") != key_of("2001:db8:0:2::1"));
+}
+
+// Lines from several threads.
+class LogLines {
+public:
+    Log sink() {
+        return [this](std::string_view line) {
+            const std::lock_guard lock(mutex_);
+            lines_.emplace_back(line);
+        };
+    }
+    std::vector<std::string> take() {
+        const std::lock_guard lock(mutex_);
+        return std::exchange(lines_, {});
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<std::string> lines_;
+};
+
+void failures_are_logged_and_refusals_are_not() {
+    LogLines lines;
+    std::atomic<bool> sabotage = false;
+    LoopbackOptions options;
+    options.log = lines.sink();
+    options.hooks.log = lines.sink();
+    options.hooks.after_step = [&](PublishStep) {
+        if (sabotage) {
+            throw std::runtime_error("sabotaged");
+        }
+    };
+    Loopback server(std::move(options));
+    Raw peer(server, "alice");
+    CHECK(peer.ask(Download{"missing"}) == error("NOT_FOUND"));
+    const auto revision = peer.start_upload("a", 3);
+    peer.write("abc" + digest_of("abc"));
+    CHECK(peer.expect() == Message{Success{revision}});
+    CHECK(peer.ask(Upload{"a", 1}) == error("ALREADY_EXISTS"));
+    CHECK(lines.take().empty());
+
+    for (const auto& entry : fs::directory_iterator(server.root() / "store" / "objects")) {
+        fs::remove(entry.path());
+    }
+    peer.write(frame(Download{"a"}));
+    CHECK(peer.ended());
+    const auto missing = lines.take();
+    CHECK(missing.size() == 1 && missing[0].starts_with("open object ") &&
+          missing[0].ends_with(": No such file or directory"));
+
+    sabotage = true;
+    Raw second(server, "alice");
+    (void)second.start_upload("b", 3);
+    second.write("abc" + digest_of("abc"));
+    CHECK(second.ended());
+    CHECK(lines.take() == std::vector{"run a job: sabotaged"s});
+}
+
 void a_failed_allocation_gives_everything_back() {
     LoopbackOptions options;
     options.limits.transfers = 1;
@@ -994,7 +1152,10 @@ void the_connection_limit_is_not_a_spin() {
 }
 
 void running_out_of_descriptors_is_not_a_spin() {
-    Loopback server;
+    LogLines lines;
+    LoopbackOptions options;
+    options.log = lines.sink();
+    Loopback server(std::move(options));
     Raw early(server, "alice");
     const int waiting = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     const int highest = ::dup(waiting);
@@ -1011,6 +1172,7 @@ void running_out_of_descriptors_is_not_a_spin() {
     CHECK(setrlimit(RLIMIT_NOFILE, &before) == 0);
     server.await([](const ServerStats& now) { return now.connections == 2; });
     ::close(waiting);
+    CHECK(lines.take() == std::vector{"accept a connection: Too many open files"s}); // Once.
 }
 
 // Stopping
@@ -1183,6 +1345,11 @@ int main() {
     a_cancelled_upload_never_comes_back();
 
     a_full_server_answers_busy();
+    one_user_cannot_take_every_slot();
+    a_transfer_counts_until_its_slot_is_free();
+    one_address_cannot_take_every_connection();
+    addresses_are_grouped_by_who_controls_them();
+    failures_are_logged_and_refusals_are_not();
     a_failed_allocation_gives_everything_back();
     deferred_jobs_all_run();
     a_cancelled_deferred_job_never_runs();

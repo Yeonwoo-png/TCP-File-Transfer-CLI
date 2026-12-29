@@ -774,15 +774,43 @@ void test_unlistable_names_are_refused() {
     }
 }
 
+void test_broken_objects_are_logged() {
+    TempRoot temp;
+    std::vector<std::string> lines;
+    Store store(temp.store(), {nullptr, [&](std::string_view line) { lines.emplace_back(line); }});
+    put(store, "a", "content");
+    const auto objects = temp.store() / "objects";
+    const auto file = fs::directory_iterator(objects)->path();
+    fs::resize_file(file, 0);
+    auto object = open(store, "a");
+    std::byte byte;
+    CHECK(!object.read({&byte, 1}));
+    CHECK(lines ==
+          std::vector{"read object " + file.filename().string() + ": shorter than recorded"});
+
+    lines.clear();
+    {
+        const auto upload = begin(store, "b", 1);
+        for (const auto& entry : fs::directory_iterator(objects)) {
+            if (entry.path().extension() == ".staging") {
+                fs::remove(entry.path());
+            }
+        }
+    }
+    CHECK(lines == std::vector{"remove an abandoned object: No such file or directory"s});
+}
+
 void test_failed_commit_is_definitive() {
     TempRoot temp;
-    Store store(temp.store());
+    std::vector<std::string> lines;
+    Store store(temp.store(), {nullptr, [&](std::string_view line) { lines.emplace_back(line); }});
     put(store, "before", "kept");
     auto upload = begin(store, "a", 3);
     CHECK(!upload.write(bytes_of("abc")));
     wal_fault = WalFault::one_failed_sync;
     CHECK(upload.publish(digest_of("abc")) == StoreError::failed);
     CHECK(wal_fault == WalFault::none);
+    CHECK(lines.size() == 1 && lines[0].starts_with("commit a publication: "));
     CHECK(open_error(store, "a") == StoreError::not_found);
     CHECK(object_files(temp.store()).size() == 1);
     put(store, "a", "second try");
@@ -1032,7 +1060,9 @@ void test_database_files_are_private() {
 void test_failed_synchronization_is_not_published() {
     TempRoot temp;
     std::vector<PublishStep> steps;
-    Store store(temp.store(), {[&](PublishStep step) { steps.push_back(step); }});
+    std::vector<std::string> lines;
+    Store store(temp.store(), {[&](PublishStep step) { steps.push_back(step); },
+                               [&](std::string_view line) { lines.emplace_back(line); }});
     using Steps = std::vector<PublishStep>;
     for (const auto type : {mode_t{S_IFREG}, mode_t{S_IFDIR}}) {
         steps.clear();
@@ -1046,6 +1076,9 @@ void test_failed_synchronization_is_not_published() {
         CHECK(open_error(store, "a") == StoreError::not_found);
         CHECK(object_files(temp.store()).empty());
     }
+    CHECK((lines ==
+           std::vector<std::string>{"synchronize an upload: Input/output error",
+                                    "synchronize the object directory: Input/output error"}));
     put(store, "a", "fresh");
 }
 
@@ -1220,6 +1253,7 @@ int main() {
     test_byte_limit_breaks_a_page();
     test_malformed_cursors();
     test_unlistable_names_are_refused();
+    test_broken_objects_are_logged();
     test_failed_commit_is_definitive();
     test_uncertain_commit_keeps_the_name();
     test_uncertain_commit_can_survive_a_crash();

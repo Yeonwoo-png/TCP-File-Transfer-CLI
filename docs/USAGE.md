@@ -38,6 +38,8 @@ tcli> quit
 - `--data DIR` holds everything: `store/` for files and their metadata, `auth.db` for users. Only the system user who runs the server can read it, so run the `user` commands as that user. One server at a time can use a directory.
 - `--cert` is the certificate chain, the server's own certificate first. `--key` is its unencrypted private key. Both are read at start, so restart to renew them.
 - `tcli-server --help` lists the limits and their defaults. 16 transfers with two 64 KiB buffers each hold at most 2 MiB of file data in memory.
+- One user can use at most 8 of the 16 transfers (`--transfers-per-user`), and further ones get `SERVER_BUSY`. One address can have at most 32 of the 256 connections (`--connections-per-address`), and further ones are closed at once. In IPv6 this counts each /64 network, because one host usually has a whole one. Raise it if many users share one address, for example behind a proxy.
+- Failures of the disk or a database are written to standard error, one line each with the time in UTC. Lines name internal object IDs, never tokens, file names or contents. Refused requests and lost connections are not logged. About 60 lines a minute are written at most, and a later line says how many were left out. The server never waits for the reader of standard error, but at exit it drops lines that are not read within a second.
 - Uploads are refused with `NO_SPACE` when they would leave less than 16 MiB free on the disk. The databases need that space, also to revoke a user.
 - Ctrl-C or SIGTERM stops accepting, drops incomplete transfers and finishes uploads that arrived completely. A second signal ends the process at once, which is safe for stored files.
 - To back up, stop the server and copy the whole directory. `store.db` and its `-wal` file belong together. The server refuses to start if the database is missing while its files exist.
@@ -62,8 +64,6 @@ tcli> quit
 
 No deletion, overwriting, resuming or shared files.
 
-**No limits per user or address.** The limits on connections and transfers are shared by everyone. Someone who opens many silent connections can keep others out until the login timeout, and one user can occupy every transfer slot. Restrict who can reach the port, for example with a firewall.
-
-**No log of failures.** The server does not report storage or database errors. The affected client only sees a failed request or a closed connection.
+**No defence against many addresses.** Someone who controls enough addresses can still use up all connections, or slow the server down with expensive handshakes. Restrict who can reach the port, for example with a firewall.
 
 Real power loss and use between two machines have not been tested.

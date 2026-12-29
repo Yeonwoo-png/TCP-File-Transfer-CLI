@@ -246,6 +246,25 @@ echo 'download big.bin out/damaged' | client alice >log 2>&1
 check "damaged stored bytes are detected" has digest_mismatch log
 check "and never saved" absent out/damaged
 check "no temporary file is left behind" bash -c '! ls -A out | grep -q "^\.tcli-"'
+check "the server has reported no failure so far" lacks "tcli-server:" server.log
+rm "$object"
+echo 'download big.bin out/gone' | client alice >log 2>&1
+check "a lost object is reported with the time" \
+    grep -qE '^[0-9-]{10}T[0-9:]{8}Z tcli-server: open object [0-9a-f]{32}: No such file' server.log
+stop
+
+# One address and one user cannot take everything
+
+start good --connections-per-address 1 --transfers-per-user 1
+exec 3<>"/dev/tcp/127.0.0.1/$port"
+one_connection() { [ "$(tcp_connections)" = 1 ]; }
+eventually one_connection
+check "a second connection from one address is refused" deny "TLS:" --ca ca.pem localhost "$port"
+exec 3>&-
+no_connection() { [ "$(tcp_connections)" = 0 ]; }
+eventually no_connection
+echo list | client alice >log 2>&1
+check "and accepted once the first is gone" has c1 log
 stop
 check "no server output holds a token" bash -c '! cat *.token | grep -qFf - every.log'
 

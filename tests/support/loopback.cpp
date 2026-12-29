@@ -114,7 +114,7 @@ Loopback::Loopback(LoopbackOptions options)
     CHECK(::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) == 0);
     port_ = ntohs(address.sin_port);
     server_ = std::make_unique<Server>(listener, std::move(options.transports), identities, store_,
-                                       std::move(options.limits));
+                                       std::move(options.limits), std::move(options.log));
     thread_ = std::thread([this] { server_->run(); });
 }
 

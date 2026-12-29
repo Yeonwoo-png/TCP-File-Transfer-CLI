@@ -71,6 +71,7 @@ private:
 struct LoopbackOptions {
     Limits limits = {};
     StoreHooks hooks = {};
+    Log log = {}; // For the server. The store has its own in hooks.
     TransportFactory transports = plain();
 
     static TransportFactory plain(IoCaps caps = {});

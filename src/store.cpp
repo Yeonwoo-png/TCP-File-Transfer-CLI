@@ -312,6 +312,21 @@ struct Store::Core {
     bool reconcile(const Key& key);
     std::optional<bool> settled_commit(std::string_view revision_id);
     std::optional<StoreError> commit(const Key& key, const Record& record);
+    // Reports errno. Call it before anything else can change that.
+    StoreError failed(std::string_view action, StoreError error = StoreError::failed) const {
+        report(hooks.log, action, std::generic_category().message(errno));
+        return error;
+    }
+    StoreError failed(std::string_view action, const std::exception& cause) const {
+        report(hooks.log, action, cause.what());
+        return StoreError::failed;
+    }
+    // What stays behind only wastes space, until the store is opened again.
+    void remove_object(const std::string& name) const {
+        if (::unlinkat(objects.get(), name.c_str(), 0) != 0) {
+            failed("remove an abandoned object");
+        }
+    }
     void after(PublishStep step) const {
         if (hooks.after_step) {
             hooks.after_step(step);
@@ -459,7 +474,7 @@ std::optional<StoreError> Store::Core::promise_space(const Key& key, std::uint64
     }
     struct statvfs disk{};
     if (::fstatvfs(objects.get(), &disk) != 0) {
-        return StoreError::failed;
+        return failed("measure free disk space");
     }
     const std::uint64_t available = std::uint64_t{disk.f_bavail} * disk.f_frsize;
     const std::uint64_t taken = database_reserve + promised;
@@ -492,7 +507,8 @@ std::optional<bool> Store::Core::settled_commit(std::string_view revision_id) {
         writer->settle();
         Statement query(*writer, "SELECT 1 FROM objects WHERE revision_id = ?1");
         return query.text(1, revision_id).step();
-    } catch (const std::exception&) {
+    } catch (const std::exception& cause) {
+        failed("settle an uncertain publication", cause);
         return std::nullopt;
     }
 }
@@ -515,7 +531,7 @@ bool Store::Core::reconcile(const Key& key) {
         return false;
     }
     if (!*committed) {
-        ::unlinkat(objects.get(), reservation.storage_id.c_str(), 0);
+        remove_object(reservation.storage_id);
     }
     release(key);
     return true;
@@ -534,13 +550,15 @@ std::optional<StoreError> Store::Core::commit(const Key& key, const Record& reco
         insert.text(4, record.storage_id);
         insert.integer(5, static_cast<std::int64_t>(record.info.file_size)).blob(6, digest);
         insert.step();
-    } catch (const std::exception&) {
+    } catch (const std::exception& cause) {
+        const auto error = failed("record a publication", cause);
         writer->roll_back();
-        return StoreError::failed; // Nothing was submitted for commit.
+        return error; // Nothing was submitted for commit.
     }
     if (sqlite3_exec(writer->handle(), "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK) {
         return std::nullopt;
     }
+    report(hooks.log, "commit a publication", sqlite3_errmsg(writer->handle()));
     writer->roll_back(); // Some errors leave the transaction open.
     const auto committed = settled_commit(record.info.revision_id);
     if (!committed) {
@@ -567,9 +585,9 @@ struct StagedUpload::State {
     void discard() {
         file.close();
         if (present == File::staging) {
-            ::unlinkat(core->objects.get(), staging_name(storage_id).c_str(), 0);
+            core->remove_object(staging_name(storage_id));
         } else if (present == File::object) {
-            ::unlinkat(core->objects.get(), storage_id.c_str(), 0);
+            core->remove_object(storage_id);
         }
         present = File::none;
         if (std::exchange(reserved, false)) {
@@ -604,9 +622,9 @@ std::optional<StoreError> StagedUpload::State::write(std::span<const std::byte> 
             core->wrote(key, static_cast<std::uint64_t>(count));
             bytes = bytes.subspan(static_cast<std::size_t>(count));
         } else if (errno == ENOSPC || errno == EDQUOT) {
-            write_error = StoreError::no_space;
+            write_error = core->failed("write an upload", StoreError::no_space);
         } else if (errno != EINTR) {
-            write_error = StoreError::failed;
+            write_error = core->failed("write an upload");
         }
     }
     return write_error;
@@ -632,20 +650,20 @@ std::optional<StoreError> StagedUpload::State::publish(const Digest& declared) {
 
 std::optional<StoreError> StagedUpload::State::publish_verified(const Digest& digest) {
     if (::fsync(file.get()) != 0 || !file.close()) {
-        return StoreError::failed;
+        return core->failed("synchronize an upload");
     }
     core->after(PublishStep::file_synced);
 
     const int directory = core->objects.get();
     if (::renameat2(directory, staging_name(storage_id).c_str(), directory, storage_id.c_str(),
                     RENAME_NOREPLACE) != 0) {
-        return StoreError::failed;
+        return core->failed("rename an upload");
     }
     present = File::object;
     core->after(PublishStep::renamed);
 
     if (::fsync(directory) != 0) {
-        return StoreError::failed;
+        return core->failed("synchronize the object directory");
     }
     core->after(PublishStep::directory_synced);
 
@@ -683,6 +701,7 @@ std::optional<StoreError> StagedUpload::publish(const Digest& declared) {
 }
 
 struct StoredObject::State {
+    Log log;
     Record record;
     FileDescriptor file;
     std::uint64_t remaining = 0;
@@ -710,6 +729,9 @@ std::optional<std::size_t> StoredObject::read(std::span<std::byte> buffer) {
         count = ::read(state_->file.get(), buffer.data(), wanted);
     } while (count < 0 && errno == EINTR);
     if (count <= 0) {
+        const auto reason =
+            count < 0 ? std::generic_category().message(errno) : "shorter than recorded";
+        report(state_->log, "read object " + state_->record.storage_id, reason);
         return std::nullopt;
     }
     state_->remaining -= static_cast<std::uint64_t>(count);
@@ -746,12 +768,14 @@ std::variant<StagedUpload, StoreError> Store::begin_upload(std::string_view name
             FileDescriptor(::openat(core_->objects.get(), staging_name(upload->storage_id).c_str(),
                                     O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
         if (!upload->file) {
-            return errno == ENOSPC || errno == EDQUOT ? StoreError::no_space : StoreError::failed;
+            const bool full = errno == ENOSPC || errno == EDQUOT;
+            return core_->failed("create a staging file",
+                                 full ? StoreError::no_space : StoreError::failed);
         }
         upload->present = StagedUpload::State::File::staging;
         return StagedUpload(std::move(upload));
-    } catch (const DatabaseError&) {
-        return StoreError::failed;
+    } catch (const DatabaseError& cause) {
+        return core_->failed("begin an upload", cause);
     }
 }
 
@@ -765,13 +789,13 @@ std::variant<StoredObject, StoreError> Store::open(std::string_view name_space,
         FileDescriptor file(::openat(core_->objects.get(), record->storage_id.c_str(),
                                      O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
         if (!file) {
-            return StoreError::failed;
+            return core_->failed("open object " + record->storage_id);
         }
         const auto size = record->info.file_size;
         return StoredObject(std::make_unique<StoredObject::State>(
-            StoredObject::State{std::move(*record), std::move(file), size}));
-    } catch (const DatabaseError&) {
-        return StoreError::failed;
+            StoredObject::State{core_->hooks.log, std::move(*record), std::move(file), size}));
+    } catch (const DatabaseError& cause) {
+        return core_->failed("look up a file", cause);
     }
 }
 
@@ -799,8 +823,8 @@ std::variant<ListResult, RequestError, StoreError> Store::list(std::string_view 
                                       static_cast<std::uint64_t>(query.integer_at(1)),
                                       query.bytes_at(2)});
         }
-    } catch (const DatabaseError&) {
-        return StoreError::failed;
+    } catch (const DatabaseError& cause) {
+        return core_->failed("list files", cause);
     }
 
     const auto drop_last = [&] {
@@ -817,7 +841,9 @@ std::variant<ListResult, RequestError, StoreError> Store::list(std::string_view 
             return result;
         }
         if (!std::holds_alternative<FrameError>(frame) || result.entries.size() < 2) {
-            return StoreError::failed; // A damaged record, not a page that is too long.
+            // A damaged record, not a page that is too long.
+            report(core_->hooks.log, "list files", "invalid object record");
+            return StoreError::failed;
         }
         drop_last();
     }

@@ -314,12 +314,17 @@ void newer_formats_are_refused() {
 
 void database_errors_deny() {
     const Directory directory;
-    AuthStore store(directory.file());
+    std::vector<std::string> lines;
+    AuthStore store(directory.file(), [&](std::string_view line) { lines.emplace_back(line); });
     const auto token = add(store, "alice");
     const auto alice = log_in(store, token);
+    CHECK(!store.authenticate("unknown"));
+    CHECK(lines.empty()); // An ordinary refusal.
     execute(directory.file(), "ALTER TABLE users RENAME TO hidden");
     CHECK(!store.allowed(alice));
     CHECK(!store.authenticate(token));
+    CHECK(lines ==
+          std::vector<std::string>(2, "user database, access denied: no such table: users"));
     CHECK(fails(store.list_users(), AuthError::failed));
     CHECK(fails(store.add_user("bob"), AuthError::failed));
     CHECK(fails(store.replace_token("alice"), AuthError::failed));

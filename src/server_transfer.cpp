@@ -29,6 +29,16 @@ struct Published {
     std::optional<StoreError> error;
 };
 
+std::string describe(const std::exception_ptr& error) {
+    try {
+        std::rethrow_exception(error);
+    } catch (const std::exception& cause) {
+        return cause.what();
+    } catch (...) {
+        return "unknown error";
+    }
+}
+
 // The ERROR code for a request the store refused, or none when the server is at fault.
 const char* refusal_code(StoreError error) {
     switch (error) {
@@ -66,6 +76,9 @@ Server::Loop::Buffer::~Buffer() {
 void Server::Loop::finish_jobs() {
     for (auto& completion : workers.take_completions()) {
         Completion done(std::move(completion)); // Settled at the end of each turn.
+        if (done.error) {
+            report(log, "run a job", describe(done.error));
+        }
         const auto place = operations.find(done.id.operation);
         // Both IDs have to match, although the server never reuses either.
         if (place != operations.end() && place->second->id == done.id) {
@@ -289,15 +302,24 @@ void Server::Loop::on_sweep_done(Operation& operation, Completion& done) {
 
 // Admission of transfers.
 
+std::size_t Server::Loop::transfers_of(const std::string& user) const {
+    return static_cast<std::size_t>(std::ranges::count_if(operations, [&](const auto& entry) {
+        const auto& transfer = entry.second->transfer;
+        return transfer && transfer->user == user;
+    }));
+}
+
 template <class T, class Request>
 void Server::Loop::admit_transfer(Connection& connection, Request request,
                                   Operation::Handler handler) {
-    if (counters.transfers == limits.transfers) {
+    if (counters.transfers == limits.transfers ||
+        transfers_of(connection.identity.user) >= limits.transfers_per_user) {
         refuse(connection, "SERVER_BUSY");
         return;
     }
     auto& operation = begin_operation(connection);
     operation.transfer = std::make_unique<Transfer>();
+    operation.transfer->user = connection.identity.user;
     ++counters.transfers;
     auto job = [&users = identities, &files = store, identity = connection.identity,
                 request = std::move(request)] {

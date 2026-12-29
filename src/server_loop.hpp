@@ -75,6 +75,7 @@ struct Server::Loop {
     // An admitted upload or download. It holds a slot until its operation is erased. While a
     // job runs, the job owns one buffer and the staged upload or stored object.
     struct Transfer {
+        std::string user; // Counts against this user's share until the slot is free.
         std::optional<StagedUpload> staged;
         std::optional<StoredObject> object;
         std::vector<Buffer> spare;
@@ -117,9 +118,11 @@ struct Server::Loop {
     enum class Wait { login, idle, client, server };
 
     struct Connection {
-        Connection(std::uint64_t number, std::unique_ptr<Transport> stream, const Limits& limits);
+        Connection(std::uint64_t number, std::string peer, std::unique_ptr<Transport> stream,
+                   const Limits& limits);
 
         std::uint64_t id;
+        std::string address; // From peer_key.
         std::unique_ptr<Transport> transport;
         Conversation conversation;
         Decoder decoder;
@@ -138,13 +141,14 @@ struct Server::Loop {
     };
 
     Loop(int listening_socket, TransportFactory factory, Identities& users, Store& files,
-         Limits limit);
+         Limits limit, Log sink);
 
     // server.cpp
     void run();
     [[nodiscard]] int timeout() const;
     void update_accepting();
     void accept_connections();
+    void add_connection(int socket, const std::string& address);
     void begin_stop();
     void expire(Clock::time_point now);
     void watch(Connection& connection, std::uint32_t events);
@@ -170,6 +174,7 @@ struct Server::Loop {
 
     // server_transfer.cpp. A handler may close the connection and erase the operation.
     void finish_jobs();
+    [[nodiscard]] std::size_t transfers_of(const std::string& user) const;
     void retry_deferred();
     void submit(Operation& operation, Work work, Operation::Handler handler);
     Operation& create_operation(std::uint64_t connection_id);
@@ -218,10 +223,12 @@ struct Server::Loop {
     Identities& identities;
     Store& store;
     const Limits limits;
+    const Log log;
     Workers workers;
 
     std::uint64_t next_id; // Shared by connections and operations, and never reused.
     std::unordered_map<std::uint64_t, std::unique_ptr<Connection>> connections;
+    std::unordered_map<std::string, std::size_t> connections_from; // By address, never zero.
     std::unordered_map<std::uint64_t, std::unique_ptr<Operation>> operations;
     std::deque<std::uint64_t> deferred;  // Operations whose job was refused, oldest first.
     std::vector<std::uint64_t> runnable; // Connections that used up their turn.
@@ -231,6 +238,7 @@ struct Server::Loop {
     bool listening = false;
     bool sweeping = false;
     Clock::time_point accept_after{};
+    Clock::time_point next_accept_report{};
     Clock::time_point next_sweep;
     Clock::time_point next_expiry = Clock::time_point::max(); // No deadline is earlier.
 };

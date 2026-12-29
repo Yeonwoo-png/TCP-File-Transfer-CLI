@@ -194,7 +194,7 @@ void AuthStore::Close::operator()(sqlite3* database) const {
     sqlite3_close(database);
 }
 
-AuthStore::AuthStore(const std::filesystem::path& file) {
+AuthStore::AuthStore(const std::filesystem::path& file, Log log) : log_(std::move(log)) {
     create_private(file);
     sqlite3* database = nullptr;
     // The mutex already keeps threads apart.
@@ -302,7 +302,8 @@ std::optional<Identity> AuthStore::authenticate(std::string_view token) {
     const std::lock_guard lock(mutex_);
     Statement select(database_.get(),
                      "SELECT name, token_hash FROM users WHERE token_hash = ?1 AND revoked = 0");
-    if (select.bind(1, hash).step() != SQLITE_ROW) {
+    if (const int status = select.bind(1, hash).step(); status != SQLITE_ROW) {
+        report_failure(status);
         return std::nullopt;
     }
     return Identity{select.text(0), select.blob(1)};
@@ -312,7 +313,16 @@ bool AuthStore::allowed(const Identity& identity) {
     const std::lock_guard lock(mutex_);
     Statement select(database_.get(),
                      "SELECT 1 FROM users WHERE name = ?1 AND token_hash = ?2 AND revoked = 0");
-    return select.bind(1, identity.user).bind_blob(2, identity.credential).step() == SQLITE_ROW;
+    const int status = select.bind(1, identity.user).bind_blob(2, identity.credential).step();
+    report_failure(status);
+    return status == SQLITE_ROW;
+}
+
+// Rows and their absence are answers, not failures. The caller holds the mutex.
+void AuthStore::report_failure(int status) {
+    if (status != SQLITE_ROW && status != SQLITE_DONE) {
+        report(log_, "user database, access denied", sqlite3_errmsg(database_.get()));
+    }
 }
 
 } // namespace tcli

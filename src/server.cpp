@@ -1,3 +1,4 @@
+#include "peer_address.hpp"
 #include "server_loop.hpp"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 namespace tcli {
 namespace {
@@ -23,6 +25,7 @@ constexpr std::uint64_t first_id = 16;
 
 constexpr int accept_turn = 64;
 constexpr auto accept_backoff = std::chrono::milliseconds(100);
+constexpr auto accept_report_interval = std::chrono::minutes(1);
 constexpr std::size_t scratch_size = 16 * 1024;
 
 int checked_fd(int fd, const char* action) {
@@ -41,10 +44,11 @@ void add(int epoll, int fd, std::uint64_t key) {
 
 } // namespace
 
-Server::Loop::Connection::Connection(std::uint64_t number, std::unique_ptr<Transport> stream,
-                                     const Limits& limits)
-    : id(number), transport(std::move(stream)), conversation(Role::server),
-      decoder(limits.max_file_size), deadline(Clock::now() + limits.login_timeout) {
+Server::Loop::Connection::Connection(std::uint64_t number, std::string peer,
+                                     std::unique_ptr<Transport> stream, const Limits& limits)
+    : id(number), address(std::move(peer)), transport(std::move(stream)),
+      conversation(Role::server), decoder(limits.max_file_size),
+      deadline(Clock::now() + limits.login_timeout) {
 #ifdef TCLI_LOOPBACK_IDENTITY
     if (limits.fixed_user) {
         conversation = Conversation::authenticated(Role::server);
@@ -55,15 +59,16 @@ Server::Loop::Connection::Connection(std::uint64_t number, std::unique_ptr<Trans
 }
 
 Server::Loop::Loop(int listening_socket, TransportFactory factory, Identities& users, Store& files,
-                   Limits limit)
+                   Limits limit, Log sink)
     : listener(listening_socket),
       stop_event(checked_fd(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC), "eventfd")),
       epoll(checked_fd(::epoll_create1(EPOLL_CLOEXEC), "epoll_create1")),
       transports(std::move(factory)), identities(users), store(files), limits(std::move(limit)),
-      workers(limits.workers, limits.queued_jobs, limits.completions), next_id(first_id),
-      scratch(scratch_size), next_sweep(Clock::now() + limits.revocation_sweep) {
+      log(std::move(sink)), workers(limits.workers, limits.queued_jobs, limits.completions),
+      next_id(first_id), scratch(scratch_size), next_sweep(Clock::now() + limits.revocation_sweep) {
     const auto zero = std::chrono::milliseconds(0);
     if (!transports || limits.buffer_size == 0 || limits.transfers == 0 ||
+        limits.transfers_per_user == 0 || limits.connections_per_address == 0 ||
         limits.connections == 0 || limits.login_timeout <= zero || limits.idle_timeout <= zero ||
         limits.transfer_timeout <= zero || limits.revocation_sweep <= zero) {
         throw std::invalid_argument("server limits must be positive");
@@ -147,36 +152,55 @@ void Server::Loop::update_accepting() {
 void Server::Loop::accept_connections() {
     for (int turn = 0; turn < accept_turn && !stopping && connections.size() < limits.connections;
          ++turn) {
-        const int socket =
-            ::accept4(listener.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
-        if (socket < 0) {
-            if (errno == EINTR || errno == ECONNABORTED) {
-                continue;
+        sockaddr_storage peer{};
+        socklen_t size = sizeof peer;
+        const int socket = ::accept4(listener.get(), reinterpret_cast<sockaddr*>(&peer), &size,
+                                     SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (socket >= 0) {
+            add_connection(socket, peer_key(peer));
+            continue;
+        }
+        if (errno == EINTR || errno == ECONNABORTED) {
+            continue;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK) { // Most likely out of descriptors.
+            const auto now = Clock::now();
+            if (now >= next_accept_report) {
+                report(log, "accept a connection", std::generic_category().message(errno));
+                next_accept_report = now + accept_report_interval;
             }
-            if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                accept_after = Clock::now() + accept_backoff; // Most likely out of descriptors.
-            }
+            accept_after = now + accept_backoff;
+        }
+        return;
+    }
+}
+
+void Server::Loop::add_connection(int socket, const std::string& address) {
+    const auto others = connections_from.find(address);
+    if (others != connections_from.end() && others->second >= limits.connections_per_address) {
+        ::close(socket);
+        return;
+    }
+    // Without this, the digest after a payload could wait for a delayed acknowledgement.
+    const int on = 1;
+    ::setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
+    Connection* accepted = nullptr;
+    try {
+        auto transport = transports(socket);
+        if (!transport) {
             return;
         }
-        // Without this, the digest after a payload could wait for a delayed acknowledgement.
-        const int on = 1;
-        ::setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
-        Connection* accepted = nullptr;
-        try {
-            if (auto transport = transports(socket)) {
-                const auto id = next_id++;
-                auto connection = std::make_unique<Connection>(id, std::move(transport), limits);
-                accepted = connections.emplace(id, std::move(connection)).first->second.get();
-            }
-        } catch (const std::exception&) {
-            continue; // Refuse this one and keep the others.
-        }
-        if (accepted) {
-            ++counters.connections;
-            next_expiry = std::min(next_expiry, accepted->deadline);
-            drive(*accepted);
-        }
+        const auto id = next_id++;
+        auto connection = std::make_unique<Connection>(id, address, std::move(transport), limits);
+        accepted = connections.emplace(id, std::move(connection)).first->second.get();
+    } catch (const std::exception& cause) {
+        report(log, "set up a connection", cause.what());
+        return; // Refuse this one and keep the others.
     }
+    ++connections_from[address];
+    ++counters.connections;
+    next_expiry = std::min(next_expiry, accepted->deadline);
+    drive(*accepted);
 }
 
 void Server::Loop::begin_stop() {
@@ -238,6 +262,9 @@ void Server::Loop::close(Connection& connection) {
         ::epoll_ctl(epoll.get(), EPOLL_CTL_DEL, connection.transport->fd(), nullptr);
     }
     auto* const operation = operation_of(connection);
+    if (const auto place = connections_from.find(connection.address); --place->second == 0) {
+        connections_from.erase(place);
+    }
     connections.erase(connection.id);
     --counters.connections;
     if (operation) {
@@ -251,9 +278,9 @@ Server::Loop::Connection* Server::Loop::find_connection(std::uint64_t id) {
 }
 
 Server::Server(int listener, TransportFactory transports, Identities& identities, Store& store,
-               Limits limits)
+               Limits limits, Log log)
     : loop_(std::make_unique<Loop>(listener, std::move(transports), identities, store,
-                                   std::move(limits))) {}
+                                   std::move(limits), std::move(log))) {}
 
 Server::~Server() = default;
 

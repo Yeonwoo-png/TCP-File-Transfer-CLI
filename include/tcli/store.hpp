@@ -1,5 +1,6 @@
 #pragma once
 
+#include <tcli/log.hpp>
 #include <tcli/protocol.hpp>
 #include <tcli/sha256.hpp>
 
@@ -33,6 +34,7 @@ enum class PublishStep { file_synced, renamed, directory_synced, committed };
 struct StoreHooks {
     // Runs on the publishing thread after each step, with no store lock held.
     std::function<void(PublishStep)> after_step;
+    Log log = {}; // Told why an operation failed. Refusals such as not_found are no failures.
 };
 
 // One reserved name and its private staging file. One owner at a time, which may be

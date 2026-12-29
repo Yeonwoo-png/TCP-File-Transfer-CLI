@@ -22,7 +22,7 @@ memory() { awk -v key="$1:" '$1 == key { printf "%.1f", $2 / 1024 }' "/proc/$ser
 while read -r clients size; do
     # A new server each time, so that its peak memory belongs to one row.
     "$bin/tcli-server" serve --data "$data" --cert "$work/cert" --key "$work/key" \
-        --listen 127.0.0.1 --port 0 >"$work/log" 2>&1 &
+        --listen 127.0.0.1 --port 0 --transfers-per-user 16 >"$work/log" 2>&1 &
     server=$!
     until grep -q '^Listening' "$work/log"; do sleep 0.05; done
     port=$(sed -n 's/^Listening on port //p' "$work/log")

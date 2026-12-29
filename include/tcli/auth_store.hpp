@@ -10,6 +10,7 @@
 #include <vector>
 
 #include <tcli/identities.hpp>
+#include <tcli/log.hpp>
 
 struct sqlite3;
 
@@ -35,7 +36,8 @@ class AuthStore final : public Identities {
 public:
     // Creates the file, readable only by its owner, if it is missing. Throws
     // std::runtime_error if it cannot be used.
-    explicit AuthStore(const std::filesystem::path& file);
+    // The log is told when a database error denies access.
+    explicit AuthStore(const std::filesystem::path& file, Log log = {});
 
     // Returns the user's token. This is the only time it can be seen.
     [[nodiscard]] std::variant<std::string, AuthError> add_user(std::string_view name);
@@ -58,6 +60,9 @@ private:
     struct Close {
         void operator()(sqlite3* database) const;
     };
+    void report_failure(int status);
+
+    Log log_;
     std::mutex mutex_; // Guards the connection.
     std::unique_ptr<sqlite3, Close> database_;
 };

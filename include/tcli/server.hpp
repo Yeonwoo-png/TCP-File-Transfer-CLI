@@ -9,6 +9,7 @@
 #include <string>
 
 #include <tcli/identities.hpp>
+#include <tcli/log.hpp>
 #include <tcli/store.hpp>
 #include <tcli/transport.hpp>
 
@@ -17,8 +18,10 @@ namespace tcli {
 struct Limits {
     std::size_t buffer_size = 64 * 1024; // Each transfer has two.
     std::size_t transfers = 16;
+    std::size_t transfers_per_user = 8;
     std::size_t workers = 4;
     std::size_t connections = 256;
+    std::size_t connections_per_address = 32; // In IPv6, per network of 64 bits.
     std::uint64_t max_file_size = std::uint64_t{10} << 30;
     std::size_t queued_jobs = 64;
     std::size_t completions = 128;
@@ -52,7 +55,7 @@ public:
     // Owns the listening socket. The identities and the store must outlive the server.
     // Throws std::invalid_argument for a limit that is not positive, or std::system_error.
     Server(int listener, TransportFactory transports, Identities& identities, Store& store,
-           Limits limits = {});
+           Limits limits = {}, Log log = {});
     ~Server();
     Server(const Server&) = delete;
     Server& operator=(const Server&) = delete;
