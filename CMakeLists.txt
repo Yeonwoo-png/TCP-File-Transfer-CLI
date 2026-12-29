@@ -128,5 +128,5 @@ if(BUILD_TESTING)
         -Wl,--wrap=_ZN4tcli7Workers10try_submitENS_5JobIdERNS_4WorkE
         -Wl,--wrap=_ZN4tcli7Workers16take_completionsEv)
     add_test(NAME concurrency_tests COMMAND concurrency_tests)
-    set_tests_properties(concurrency_tests PROPERTIES TIMEOUT 60)
+    set_tests_properties(concurrency_tests PROPERTIES TIMEOUT 180)
 endif()

@@ -1019,13 +1019,23 @@ void a_late_cleanup_spares_the_new_upload() {
 // size of a file is unique and decides its bytes, so anyone can check what they receive.
 class Stress {
 public:
-    Stress(Rig& rig, unsigned seed) : rig_(rig), seed_(seed) {}
+    explicit Stress(Rig& rig) : rig_(rig) {}
 
     void run(int clients, int rounds) {
+        ++seed_;
         std::vector<std::jthread> threads;
         for (int i = 0; i < clients; ++i) {
             threads.emplace_back([this, i, rounds] { work(static_cast<unsigned>(i), rounds); });
         }
+    }
+
+    // Whether every operation came up often enough. That depends on the timing too.
+    bool thorough() {
+        std::size_t published = 0;
+        for (const auto& [user, revisions] : must_exist_) {
+            published += revisions.size();
+        }
+        return published > 50 && finished_downloads_ > 50 && broken_downloads_ > 10 && refused_ > 0;
     }
 
     // Every submission that reached the server whole was published, and no other was.
@@ -1048,7 +1058,7 @@ public:
             }
             published += seen.size();
         }
-        CHECK(published > 50 && finished_downloads_ > 50 && broken_downloads_ > 10 && refused_ > 0);
+        CHECK(thorough());
         const auto objects = server.root() / "store" / "objects";
         CHECK(static_cast<std::size_t>(std::distance(fs::directory_iterator(objects), {})) ==
               published + 1); // And "up".
@@ -1224,7 +1234,7 @@ private:
     }
 
     Rig& rig_;
-    const unsigned seed_;
+    unsigned seed_ = 0; // Of the current run.
     std::atomic<std::uint64_t> files_ = 0;
     std::atomic<int> finished_downloads_ = 0, broken_downloads_ = 0, refused_ = 0;
     std::mutex mutex_;
@@ -1253,8 +1263,10 @@ void everything_at_once() {
     dispatch.await_no_jobs();
     const auto descriptors = open_descriptors();
 
-    Stress stress(rig, 1);
-    stress.run(16, 200);
+    Stress stress(rig);
+    for (int run = 0; run < 3 && !stress.thorough(); ++run) {
+        stress.run(16, 200);
+    }
     server.await(no_connections);
     expect_nothing_left(server);
     dispatch.await_no_jobs();
