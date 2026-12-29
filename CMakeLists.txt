@@ -27,10 +27,6 @@ target_include_directories(tcli_protocol PUBLIC include)
 target_link_libraries(tcli_protocol PRIVATE nlohmann_json::nlohmann_json)
 
 find_package(Threads REQUIRED)
-add_library(tcli_server src/workers.cpp)
-target_compile_features(tcli_server PUBLIC cxx_std_20)
-target_include_directories(tcli_server PUBLIC include)
-target_link_libraries(tcli_server PUBLIC Threads::Threads)
 
 add_library(tcli_sha256 src/sha256.cpp)
 target_compile_features(tcli_sha256 PUBLIC cxx_std_20)
@@ -52,6 +48,10 @@ add_library(tcli_auth src/auth_store.cpp)
 target_compile_features(tcli_auth PUBLIC cxx_std_20)
 target_include_directories(tcli_auth PUBLIC include)
 target_link_libraries(tcli_auth PRIVATE tcli_sha256 SQLite3::SQLite3)
+
+set(tcli_server_sources src/workers.cpp src/server.cpp src/server_session.cpp src/server_transfer.cpp)
+add_library(tcli_server ${tcli_server_sources})
+target_link_libraries(tcli_server PUBLIC tcli_store Threads::Threads)
 
 if(BUILD_TESTING)
     foreach(name protocol_tests conversation_tests)
@@ -92,4 +92,15 @@ if(BUILD_TESTING)
     target_link_libraries(auth_store_tests PRIVATE tcli_auth SQLite3::SQLite3 Threads::Threads)
     add_test(NAME auth_store_tests COMMAND auth_store_tests)
     set_tests_properties(auth_store_tests PROPERTIES TIMEOUT 60)
+
+    # The server, built with a fixed test identity. Never link this into a deployable binary.
+    add_library(tcli_test_server ${tcli_server_sources} tests/support/loopback.cpp)
+    target_compile_definitions(tcli_test_server PUBLIC TCLI_LOOPBACK_IDENTITY)
+    target_link_libraries(tcli_test_server PUBLIC tcli_store tcli_client tcli_test_support Threads::Threads)
+
+    # The server tests inject faults beneath SQLite, so they link it directly.
+    add_executable(server_tests tests/server_tests.cpp)
+    target_link_libraries(server_tests PRIVATE tcli_test_server SQLite3::SQLite3)
+    add_test(NAME server_tests COMMAND server_tests)
+    set_tests_properties(server_tests PROPERTIES TIMEOUT 60)
 endif()

@@ -1,0 +1,109 @@
+#pragma once
+
+#include "plain_transport.hpp"
+
+#include <tcli/client.hpp>
+#include <tcli/server.hpp>
+
+#include <condition_variable>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <thread>
+
+namespace tcli::test {
+
+// Holds whoever passes while it is closed.
+class Gate {
+public:
+    void close();
+    void open();
+    void pass();
+    void await_arrivals(int count); // Waits until this many callers stand at the closed gate.
+
+private:
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    bool closed_ = false;
+    int waiting_ = 0;
+};
+
+// The token "token-alice" belongs to alice, unless she was revoked.
+class FakeIdentities final : public Identities {
+public:
+    std::optional<std::string> authenticate(std::string_view token) override;
+    bool allowed(std::string_view user) override;
+
+    void revoke(std::string_view user);
+    void restore(std::string_view user);
+    int checks(std::string_view user); // Finished calls of allowed for this user.
+
+    Gate login;     // Passed by every authenticate call.
+    Gate held;      // Passed by allowed for the user "held", to occupy workers.
+    Gate admission; // Passed by allowed for every other user.
+
+private:
+    std::mutex mutex_;
+    std::set<std::string, std::less<>> revoked_;
+    std::multiset<std::string, std::less<>> checked_;
+};
+
+class TempDirectory {
+public:
+    TempDirectory();
+    ~TempDirectory();
+    TempDirectory(const TempDirectory&) = delete;
+    TempDirectory& operator=(const TempDirectory&) = delete;
+
+    [[nodiscard]] const std::filesystem::path& path() const { return path_; }
+
+private:
+    std::filesystem::path path_;
+};
+
+struct LoopbackOptions {
+    Limits limits = {};
+    StoreHooks hooks = {};
+    TransportFactory transports = plain();
+
+    static TransportFactory plain(IoCaps caps = {});
+};
+
+// A server on its own thread, listening on a free loopback port, with a store of its own.
+class Loopback {
+public:
+    explicit Loopback(LoopbackOptions options = {});
+    ~Loopback(); // Opens every gate, then stops the server and waits for it.
+
+    [[nodiscard]] int connect() const; // A connected blocking socket.
+    void connect_with(int socket) const;
+    [[nodiscard]] Client client(ClientOptions options = {}, IoCaps caps = {}) const;
+    [[nodiscard]] Client login(std::string_view user, ClientOptions options = {}, IoCaps caps = {}) const;
+
+    // Waits until the statistics satisfy the condition, and fails the test after 10 s.
+    void await(const std::function<bool(const ServerStats&)>& condition) const;
+    void await_idle() const; // No transfer holds a slot.
+
+    void join(); // Waits for run() to return after a stop.
+    [[nodiscard]] std::chrono::nanoseconds cpu_time(); // Used by the loop thread.
+
+    Server& server() { return *server_; }
+    Store& store() { return store_; }
+    [[nodiscard]] const std::filesystem::path& root() const { return root_.path(); }
+
+    FakeIdentities identities;
+
+private:
+    TempDirectory root_;
+    Store store_;
+    int port_ = 0;
+    std::unique_ptr<Server> server_;
+    std::thread thread_;
+};
+
+} // namespace tcli::test
