@@ -30,9 +30,15 @@ void require(bool succeeded, const std::string& what) {
 
 // OpenSSL's own socket BIO uses write, which raises SIGPIPE when the peer is gone.
 
-int socket_of(BIO* bio) {
-    return *static_cast<const int*>(BIO_get_data(bio));
+TlsSocket& socket_of(BIO* bio) {
+    return *static_cast<TlsSocket*>(BIO_get_data(bio));
 }
+
+// One call into OpenSSL works through any number of key updates or handshake fragments, so
+// a peer could keep an event loop busy without ever logging in. After this many receives the
+// socket claims to be empty. The rest stays in the kernel, where polling still reports it.
+// A record takes two, one for its header and one for its content, if it is all there.
+constexpr int receives_per_call = 64;
 
 bool would_block() {
     return errno == EAGAIN || errno == EWOULDBLOCK;
@@ -42,7 +48,7 @@ int send_bytes(BIO* bio, const char* bytes, std::size_t size, std::size_t* sent)
     BIO_clear_retry_flags(bio);
     ssize_t count;
     do {
-        count = ::send(socket_of(bio), bytes, size, MSG_NOSIGNAL);
+        count = ::send(socket_of(bio).fd, bytes, size, MSG_NOSIGNAL);
     } while (count < 0 && errno == EINTR);
     if (count < 0 && would_block()) {
         BIO_set_retry_write(bio);
@@ -53,9 +59,16 @@ int send_bytes(BIO* bio, const char* bytes, std::size_t size, std::size_t* sent)
 
 int receive_bytes(BIO* bio, char* buffer, std::size_t size, std::size_t* received) {
     BIO_clear_retry_flags(bio);
+    *received = 0;
+    auto& socket = socket_of(bio);
+    if (socket.receives_left == 0) {
+        BIO_set_retry_read(bio);
+        return 0;
+    }
+    --socket.receives_left;
     ssize_t count;
     do {
-        count = ::recv(socket_of(bio), buffer, size, 0);
+        count = ::recv(socket.fd, buffer, size, 0);
     } while (count < 0 && errno == EINTR);
     if (count < 0 && would_block()) {
         BIO_set_retry_read(bio);
@@ -109,6 +122,8 @@ SSL_CTX* make_context(const SSL_METHOD* method) {
     // resends its own encrypted copy.
     SSL_CTX_set_mode(context.get(),
                      SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+    // Go on after a key update, so that want_read means an empty socket or a flood.
+    SSL_CTX_set_mode(context.get(), SSL_MODE_AUTO_RETRY);
     return context.release();
 }
 
@@ -124,8 +139,8 @@ void TlsTransport::Free::operator()(ssl_st* ssl) const {
 
 // Once the delegated constructor returns, the destructor closes the socket if this throws.
 TlsTransport::TlsTransport(int socket, ssl_ctx_st* context) : TlsTransport(socket) {
-    const int flags = fcntl(socket_, F_GETFL);
-    if (flags < 0 || fcntl(socket_, F_SETFL, flags | O_NONBLOCK) < 0) {
+    const int flags = fcntl(socket_.fd, F_GETFL);
+    if (flags < 0 || fcntl(socket_.fd, F_SETFL, flags | O_NONBLOCK) < 0) {
         throw std::system_error(errno, std::generic_category(), "nonblocking socket");
     }
     ERR_clear_error();
@@ -146,14 +161,20 @@ TlsTransport::~TlsTransport() {
         (void)SSL_shutdown(ssl_.get()); // One attempt. A full socket must not delay closing.
     }
     ssl_.reset();
-    ::close(socket_);
+    ::close(socket_.fd);
+}
+
+// Before every handshake, read and write. Each of them can receive, because each can handshake.
+void TlsTransport::prepare_call() {
+    ERR_clear_error();
+    socket_.receives_left = receives_per_call;
 }
 
 IoStatus TlsTransport::handshake() {
     if (!failure_.empty()) {
         return IoStatus::failed;
     }
-    ERR_clear_error();
+    prepare_call();
     return status_of(SSL_do_handshake(ssl_.get()));
 }
 
@@ -165,9 +186,8 @@ IoResult TlsTransport::read(std::span<std::byte> buffer) {
         return {IoStatus::ok, 0};
     }
     std::size_t count = 0;
-    ERR_clear_error();
-    const auto status =
-        status_of(SSL_read_ex(ssl_.get(), buffer.data(), buffer.size(), &count));
+    prepare_call();
+    const auto status = status_of(SSL_read_ex(ssl_.get(), buffer.data(), buffer.size(), &count));
     return {status, status == IoStatus::ok ? count : 0};
 }
 
@@ -179,7 +199,7 @@ IoResult TlsTransport::write(std::span<const std::byte> bytes) {
         return {IoStatus::ok, 0};
     }
     std::size_t count = 0;
-    ERR_clear_error();
+    prepare_call();
     const auto offered = std::min<std::size_t>(bytes.size(), SSL3_RT_MAX_PLAIN_LENGTH);
     const auto status = status_of(SSL_write_ex(ssl_.get(), bytes.data(), offered, &count));
     write_unfinished_ = status != IoStatus::ok;

@@ -13,13 +13,19 @@ struct ssl_st;
 
 namespace tcli {
 
+// What OpenSSL's socket callbacks work with.
+struct TlsSocket {
+    int fd;
+    int receives_left = 0; // In the current call.
+};
+
 // TLS 1.3 over an owned socket. TlsClient and TlsServer create it.
 class TlsTransport final : public Transport {
 public:
     // Says goodbye to the peer unless a write is unfinished or the stream has failed.
     ~TlsTransport() override;
 
-    [[nodiscard]] int fd() const override { return socket_; }
+    [[nodiscard]] int fd() const override { return socket_.fd; }
     [[nodiscard]] IoStatus handshake() override;
     [[nodiscard]] IoResult read(std::span<std::byte> buffer) override;
     [[nodiscard]] IoResult write(std::span<const std::byte> bytes) override;
@@ -33,15 +39,16 @@ private:
     friend class TlsClient;
     friend class TlsServer;
 
-    explicit TlsTransport(int socket) : socket_(socket) {}
+    explicit TlsTransport(int socket) : socket_{socket} {}
     TlsTransport(int socket, ssl_ctx_st* context);
 
+    void prepare_call();
     IoStatus status_of(int result);
 
     struct Free {
         void operator()(ssl_st* ssl) const;
     };
-    int socket_;
+    TlsSocket socket_;
     std::unique_ptr<ssl_st, Free> ssl_;
     bool write_unfinished_ = false;
     std::string_view failure_;

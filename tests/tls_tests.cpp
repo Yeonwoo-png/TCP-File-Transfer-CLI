@@ -246,7 +246,8 @@ void transfers_both_ways(std::size_t size, Shape sockets) {
         {*ends.client, *ends.server, payload},
         {*ends.server, *ends.client, {payload.rbegin(), payload.rend()}},
     };
-    while (std::ranges::any_of(directions, [](auto& d) { return d.received.size() < d.sent.size(); })) {
+    while (std::ranges::any_of(directions,
+                               [](auto& d) { return d.received.size() < d.sent.size(); })) {
         for (auto& way : directions) {
             const auto rest = std::string_view(way.sent).substr(way.accepted);
             if (!rest.empty()) {
@@ -310,14 +311,14 @@ void only_the_named_and_trusted_server_is_accepted() {
     refused(client, serve(authority.issue({.usage = "clientAuth"})), "server.test",
             "unsuitable certificate purpose");
     const Authority stranger(directory.path);
-    refused(client, serve(stranger.issue()), "server.test", "unable to get local issuer certificate");
+    refused(client, serve(stranger.issue()), "server.test",
+            "unable to get local issuer certificate");
     refused(TlsClient(stranger.file()), server, "server.test",
             "unable to get local issuer certificate");
 }
 
 void names_and_addresses_are_verified() {
-    const auto files =
-        world().authority.issue({.names = "DNS:*.wild.test,IP:127.0.0.1,IP:::1"});
+    const auto files = world().authority.issue({.names = "DNS:*.wild.test,IP:127.0.0.1,IP:::1"});
     const TlsServer server(files.chain, files.key);
     for (const auto* host : {"a.wild.test", "127.0.0.1", "::1"}) {
         auto ends = make_ends(world().client, server, host);
@@ -406,14 +407,15 @@ struct Free {
 class RawPeer {
 public:
     RawPeer(int socket, bool server, int version = TLS1_3_VERSION)
-        : socket_(socket), context_(SSL_CTX_new(server ? TLS_server_method() : TLS_client_method())) {
+        : socket_(socket),
+          context_(SSL_CTX_new(server ? TLS_server_method() : TLS_client_method())) {
         CHECK(fcntl(socket, F_SETFL, O_NONBLOCK) == 0);
         CHECK(SSL_CTX_set_max_proto_version(context_.get(), version) == 1);
         if (server) {
             const auto& files = world().files;
             CHECK(SSL_CTX_use_certificate_chain_file(context_.get(), files.chain.c_str()) == 1);
-            CHECK(SSL_CTX_use_PrivateKey_file(context_.get(), files.key.c_str(), SSL_FILETYPE_PEM) ==
-                  1);
+            CHECK(SSL_CTX_use_PrivateKey_file(context_.get(), files.key.c_str(),
+                                              SSL_FILETYPE_PEM) == 1);
         }
         ssl_.reset(SSL_new(context_.get()));
         CHECK(ssl_ && SSL_set_fd(ssl_.get(), socket) == 1);
@@ -492,8 +494,8 @@ void peers_without_tls_are_refused() {
     for (const auto& opening : openings) {
         for (const bool serving : {false, true}) {
             const auto [near, far] = connected_sockets();
-            const auto transport = serving ? world().server.accept(near)
-                                           : world().client.connect(near, "server.test");
+            const auto transport =
+                serving ? world().server.accept(near) : world().client.connect(near, "server.test");
             CHECK(::send(far, opening.data(), opening.size(), MSG_NOSIGNAL) ==
                   static_cast<ssize_t>(opening.size()));
             auto status = IoStatus::want_read;
@@ -613,9 +615,8 @@ void an_unfinished_write_never_arrives() {
                 }
             }
             ends.client.reset();
-            CHECK(drain(*ends.server) == (budget == whole
-                                              ? std::pair(message, IoStatus::closed)
-                                              : std::pair(""s, IoStatus::failed)));
+            CHECK(drain(*ends.server) == (budget == whole ? std::pair(message, IoStatus::closed)
+                                                          : std::pair(""s, IoStatus::failed)));
         }
     }
 }
@@ -696,6 +697,51 @@ void key_updates_mix_with_stalled_writes() {
         CHECK(client->write(bytes_of("after")).status == IoStatus::ok);
         CHECK(server.drain() == "after");
     }
+}
+
+// One read may not work through everything a peer sends, or that peer could keep an event
+// loop busy for as long as it likes without ever logging in.
+void a_flood_of_key_updates_is_read_piecemeal() {
+    const auto [near, far] = connected_sockets();
+    const auto client = world().client.connect(near, "server.test");
+    RawPeer server(far, true);
+    CHECK(server.shake_with(*client) == IoStatus::ok);
+    constexpr int updates = 200;
+    for (int i = 0; i < updates; ++i) {
+        CHECK(SSL_key_update(server.ssl(), SSL_KEY_UPDATE_NOT_REQUESTED) == 1);
+        CHECK(SSL_do_handshake(server.ssl()) == 1);
+    }
+    std::size_t count = 0;
+    CHECK(SSL_write_ex(server.ssl(), "after", 5, &count) == 1);
+    std::string received;
+    int calls = 1;
+    while (read_into(*client, received) == IoStatus::want_read) {
+        ++calls;
+    }
+    CHECK(received == "after");
+    CHECK(calls > 3 && calls < updates);
+}
+
+// The same for a handshake that arrives in the smallest possible records.
+void a_shredded_handshake_is_read_piecemeal() {
+    const auto [near, far] = connected_sockets();
+    const auto server = world().server.accept(near);
+    // A ClientHello of 1,000 bytes, which is nonsense, but only at its end.
+    const std::string hello = "\x01\x00\x03\xe4"s + std::string(996, 'x');
+    std::string shredded;
+    for (const char byte : hello) {
+        shredded += "\x16\x03\x01\x00\x01"s + byte;
+    }
+    CHECK(::send(far, shredded.data(), shredded.size(), 0) ==
+          static_cast<ssize_t>(shredded.size()));
+    int calls = 1;
+    IoStatus status;
+    while ((status = server->handshake()) == IoStatus::want_read && calls < 10'000) {
+        ++calls;
+    }
+    CHECK(status == IoStatus::failed);
+    CHECK(calls > 10);
+    ::close(far);
 }
 
 // The scripted server end of a real client session, on its own thread.
@@ -811,7 +857,8 @@ void a_real_client_works_over_tls() {
         CHECK(server.expect() == Message{Ready{}});
         server.write(payload);
         server.write(digest_of(payload));
-        CHECK(server.rest() == std::pair(std::get<std::string>(encode(Disconnect{})), IoStatus::closed));
+        CHECK(server.rest() ==
+              std::pair(std::get<std::string>(encode(Disconnect{})), IoStatus::closed));
     });
     ClientOptions options;
     options.timeout = 10s;
@@ -869,6 +916,8 @@ int main(int argc, char** argv) {
         TEST(a_stalled_write_resumes_from_any_buffer),
         TEST(only_accepted_bytes_survive_a_close),
         TEST(key_updates_mix_with_stalled_writes),
+        TEST(a_flood_of_key_updates_is_read_piecemeal),
+        TEST(a_shredded_handshake_is_read_piecemeal),
         TEST(a_real_client_works_over_tls),
         TEST(a_login_never_reaches_the_wrong_server),
 #undef TEST
