@@ -1,0 +1,61 @@
+#pragma once
+
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+#include <tcli/identities.hpp>
+
+struct sqlite3;
+
+namespace tcli {
+
+enum class AuthError {
+    invalid_name,   // Not 1 to 64 characters of [A-Za-z0-9._-].
+    already_exists, // This user has a token.
+    revoked,        // A new user with this name would inherit the old files.
+    not_found,
+    failed          // The database failed. list_users tells whether the change was made.
+};
+
+struct User {
+    std::string name;
+    bool revoked;
+    bool operator==(const User&) const = default;
+};
+
+// Users and the hashes of their tokens, in one SQLite file. Safe to use from several threads
+// and while other processes change the same file. A change is on disk before it returns.
+class AuthStore final : public Identities {
+public:
+    // Creates the file, readable only by its owner, if it is missing. Throws
+    // std::runtime_error if it cannot be used.
+    explicit AuthStore(const std::filesystem::path& file);
+
+    // Returns the user's token. This is the only time it can be seen.
+    [[nodiscard]] std::variant<std::string, AuthError> add_user(std::string_view name);
+
+    // Empty on success, and also if the user was already revoked.
+    [[nodiscard]] std::optional<AuthError> revoke_user(std::string_view name);
+
+    // In byte order of their names.
+    [[nodiscard]] std::variant<std::vector<User>, AuthError> list_users();
+
+    // Any database error denies access.
+    [[nodiscard]] std::optional<std::string> authenticate(std::string_view token) override;
+    [[nodiscard]] bool allowed(std::string_view user) override;
+
+private:
+    struct Close {
+        void operator()(sqlite3* database) const;
+    };
+    std::mutex mutex_; // Guards the connection.
+    std::unique_ptr<sqlite3, Close> database_;
+};
+
+} // namespace tcli

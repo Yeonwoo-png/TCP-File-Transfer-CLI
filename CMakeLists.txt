@@ -15,6 +15,11 @@ if(NOT nlohmann_json_FOUND)
 endif()
 
 find_package(OpenSSL 3.0 REQUIRED)
+find_package(SQLite3 3.37 REQUIRED)
+# CMake 4.3 renamed the target.
+if(NOT TARGET SQLite3::SQLite3)
+    add_library(SQLite3::SQLite3 ALIAS SQLite::SQLite3)
+endif()
 
 add_library(tcli_protocol src/protocol.cpp src/conversation.cpp)
 target_compile_features(tcli_protocol PUBLIC cxx_std_20)
@@ -35,15 +40,18 @@ target_link_libraries(tcli_sha256 PRIVATE OpenSSL::Crypto)
 add_library(tcli_client src/client.cpp)
 target_link_libraries(tcli_client PUBLIC tcli_protocol PRIVATE tcli_sha256)
 
-find_package(SQLite3 3.37 REQUIRED)
-# CMake 4.3 renamed the imported target.
-if(TARGET SQLite3::SQLite3)
-    set(tcli_sqlite SQLite3::SQLite3)
-else()
-    set(tcli_sqlite SQLite::SQLite3)
-endif()
 add_library(tcli_store src/store.cpp)
-target_link_libraries(tcli_store PUBLIC tcli_protocol tcli_sha256 PRIVATE ${tcli_sqlite})
+target_link_libraries(tcli_store PUBLIC tcli_protocol tcli_sha256 PRIVATE SQLite3::SQLite3)
+
+add_library(tcli_tls src/tls_transport.cpp)
+target_compile_features(tcli_tls PUBLIC cxx_std_20)
+target_include_directories(tcli_tls PUBLIC include)
+target_link_libraries(tcli_tls PRIVATE OpenSSL::SSL)
+
+add_library(tcli_auth src/auth_store.cpp)
+target_compile_features(tcli_auth PUBLIC cxx_std_20)
+target_include_directories(tcli_auth PUBLIC include)
+target_link_libraries(tcli_auth PRIVATE tcli_sha256 SQLite3::SQLite3)
 
 if(BUILD_TESTING)
     foreach(name protocol_tests conversation_tests)
@@ -68,7 +76,20 @@ if(BUILD_TESTING)
 
     # The store tests inject faults beneath SQLite, so they link it directly.
     add_executable(store_tests tests/store_tests.cpp)
-    target_link_libraries(store_tests PRIVATE tcli_store ${tcli_sqlite} Threads::Threads ${CMAKE_DL_LIBS})
+    target_link_libraries(store_tests PRIVATE tcli_store SQLite3::SQLite3 Threads::Threads ${CMAKE_DL_LIBS})
     add_test(NAME store_tests COMMAND store_tests)
     set_tests_properties(store_tests PROPERTIES TIMEOUT 60)
+
+    add_executable(tls_tests tests/tls_tests.cpp tests/support/certificates.cpp)
+    target_include_directories(tls_tests PRIVATE tests/support)
+    target_link_libraries(tls_tests PRIVATE tcli_tls tcli_client tcli_sha256 OpenSSL::SSL Threads::Threads)
+    # The tests shorten, stall and break the transport's own socket calls.
+    target_link_options(tls_tests PRIVATE -Wl,--wrap=send,--wrap=recv)
+    add_test(NAME tls_tests COMMAND tls_tests)
+    set_tests_properties(tls_tests PROPERTIES TIMEOUT 60)
+
+    add_executable(auth_store_tests tests/auth_store_tests.cpp)
+    target_link_libraries(auth_store_tests PRIVATE tcli_auth SQLite3::SQLite3 Threads::Threads)
+    add_test(NAME auth_store_tests COMMAND auth_store_tests)
+    set_tests_properties(auth_store_tests PROPERTIES TIMEOUT 60)
 endif()

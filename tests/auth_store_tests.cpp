@@ -1,0 +1,362 @@
+#include "check.hpp"
+
+#include <tcli/auth_store.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <csignal>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <sqlite3.h>
+
+namespace {
+
+using namespace tcli;
+using namespace std::literals;
+namespace fs = std::filesystem;
+
+struct Directory {
+    fs::path path;
+    Directory() {
+        auto name = (fs::temp_directory_path() / "tcli-auth-XXXXXX").string();
+        CHECK(mkdtemp(name.data()) != nullptr);
+        path = name;
+    }
+    Directory(const Directory&) = delete;
+    Directory& operator=(const Directory&) = delete;
+    ~Directory() {
+        std::error_code ignored;
+        fs::remove_all(path, ignored);
+    }
+    [[nodiscard]] fs::path file() const { return path / "auth.db"; }
+};
+
+std::string add(AuthStore& store, std::string_view name) {
+    const auto added = store.add_user(name);
+    CHECK(std::holds_alternative<std::string>(added));
+    return std::get<std::string>(added);
+}
+
+template <class T>
+bool fails(const std::variant<T, AuthError>& result, AuthError error) {
+    const auto* actual = std::get_if<AuthError>(&result);
+    return actual && *actual == error;
+}
+
+std::vector<User> users(AuthStore& store) {
+    return std::get<std::vector<User>>(store.list_users());
+}
+
+// Another process running this binary. SQLite must not be used across a plain fork.
+class Process {
+public:
+    explicit Process(std::vector<std::string> arguments) {
+        arguments.insert(arguments.begin(), "auth_store_tests");
+        std::vector<char*> raw;
+        for (auto& argument : arguments) {
+            raw.push_back(argument.data());
+        }
+        raw.push_back(nullptr);
+        CHECK(posix_spawn(&id_, "/proc/self/exe", nullptr, nullptr, raw.data(), environ) == 0);
+    }
+    Process(const Process&) = delete;
+    Process& operator=(const Process&) = delete;
+    ~Process() { CHECK(id_ == 0); }
+
+    int wait() {
+        int status = 0;
+        CHECK(waitpid(std::exchange(id_, 0), &status, 0) > 0);
+        return status;
+    }
+
+private:
+    pid_t id_ = 0;
+};
+
+constexpr int batch = 20;
+
+// What a spawned process does.
+int run_child(const std::string& command, const std::string& file, const std::string& name) {
+    AuthStore store(file);
+    if (command == "revoke-and-die") {
+        CHECK(!store.revoke_user(name));
+        // The change must already be safe, without any cleanup.
+        (void)raise(SIGKILL);
+    } else if (command == "add-batch") {
+        for (int i = 0; i < batch; ++i) {
+            (void)add(store, name + std::to_string(i));
+        }
+    }
+    return EXIT_SUCCESS;
+}
+
+void a_token_identifies_its_user() {
+    const Directory directory;
+    std::string alice;
+    std::string bob;
+    {
+        AuthStore store(directory.file());
+        alice = add(store, "alice");
+        bob = add(store, "bob");
+        CHECK(alice.size() == 64 && bob.size() == 64 && alice != bob);
+        CHECK(alice.find_first_not_of("0123456789abcdef") == std::string::npos);
+        CHECK(store.authenticate(alice) == "alice");
+        CHECK(store.allowed("alice"));
+    }
+    AuthStore reopened(directory.file());
+    CHECK(reopened.authenticate(alice) == "alice");
+    CHECK(reopened.authenticate(bob) == "bob");
+    CHECK((users(reopened) == std::vector<User>{{"alice", false}, {"bob", false}}));
+}
+
+void anything_else_is_denied() {
+    const Directory directory;
+    AuthStore store(directory.file());
+    CHECK(!store.authenticate(""));
+    const auto token = add(store, "alice");
+    CHECK(!store.authenticate(""));
+    CHECK(!store.authenticate("alice"));
+    CHECK(!store.authenticate(token.substr(1)));
+    CHECK(!store.authenticate(token + "0"));
+    CHECK(!store.authenticate(token + "\0"s));
+    CHECK(!store.authenticate(std::string(64, '0')));
+    CHECK(!store.allowed("bob"));
+    CHECK(!store.allowed("Alice"));
+    CHECK(!store.allowed("alice\0"s));
+    CHECK(!store.allowed(""));
+    CHECK(!store.allowed("alice' OR '1'='1"));
+}
+
+void names_are_checked() {
+    const Directory directory;
+    AuthStore store(directory.file());
+    for (const auto& name : {""s, std::string(65, 'a'), "a b"s, "a/b"s, "a\0"s, "\xc3\xa9"s, "a\n"s}) {
+        CHECK(fails(store.add_user(name), AuthError::invalid_name));
+        CHECK(store.revoke_user(name) == AuthError::invalid_name);
+    }
+    CHECK(users(store).empty());
+    (void)add(store, std::string(64, 'a'));
+    (void)add(store, "Az09._-");
+}
+
+void a_name_is_used_once() {
+    const Directory directory;
+    AuthStore store(directory.file());
+    const auto token = add(store, "alice");
+    CHECK(fails(store.add_user("alice"), AuthError::already_exists));
+    CHECK(store.authenticate(token) == "alice");
+
+    CHECK(store.revoke_user("bob") == AuthError::not_found);
+    CHECK(!store.revoke_user("alice"));
+    CHECK(!store.authenticate(token));
+    CHECK(!store.allowed("alice"));
+    CHECK(!store.revoke_user("alice"));
+    CHECK(fails(store.add_user("alice"), AuthError::revoked));
+    CHECK(!store.allowed("alice"));
+    CHECK((users(store) == std::vector<User>{{"alice", true}}));
+}
+
+void other_processes_change_it() {
+    const Directory directory;
+    AuthStore store(directory.file());
+    const auto token = add(store, "alice");
+    CHECK(store.allowed("alice"));
+
+    Process revoke({"revoke-and-die", directory.file(), "alice"});
+    const int status = revoke.wait();
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    CHECK(!store.allowed("alice"));
+    CHECK(!store.authenticate(token));
+
+    Process adds({"add-batch", directory.file(), "user"});
+    CHECK(adds.wait() == 0);
+    CHECK(store.allowed("user0"));
+}
+
+mode_t mode_of(const fs::path& path) {
+    struct stat info {};
+    CHECK(stat(path.c_str(), &info) == 0);
+    return info.st_mode & 0777;
+}
+
+void files_are_private_and_hold_no_token() {
+    const Directory directory;
+    const auto mask = umask(0);
+    std::vector<std::string> tokens;
+    const auto scan = [&] {
+        std::size_t files = 0;
+        for (const auto& entry : fs::directory_iterator(directory.path)) {
+            ++files;
+            CHECK(mode_of(entry.path()) == 0600);
+            std::ifstream file(entry.path(), std::ios::binary);
+            const std::string bytes{std::istreambuf_iterator<char>(file), {}};
+            for (const auto& token : tokens) {
+                CHECK(bytes.find(token) == std::string::npos);
+                std::string raw;
+                for (std::size_t i = 0; i < token.size(); i += 2) {
+                    raw += static_cast<char>(std::stoi(token.substr(i, 2), nullptr, 16));
+                }
+                CHECK(bytes.find(raw) == std::string::npos);
+            }
+        }
+        return files;
+    };
+    {
+        AuthStore store(directory.file());
+        tokens = {add(store, "alice"), add(store, "bob")};
+        CHECK(!store.revoke_user("bob"));
+        CHECK(scan() > 0);
+    }
+    CHECK(scan() == 1);
+
+    // An existing file loses access that it should never have had.
+    CHECK(chmod(directory.file().c_str(), 0644) == 0);
+    AuthStore store(directory.file());
+    CHECK(mode_of(directory.file()) == 0600);
+    CHECK(store.allowed("alice"));
+    umask(mask);
+}
+
+bool unusable(const fs::path& file) {
+    try {
+        const AuthStore store(file);
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+void unusable_files_are_refused() {
+    const Directory directory;
+    CHECK(unusable(directory.path));
+    CHECK(unusable(directory.path / "missing" / "auth.db"));
+    std::ofstream(directory.path / "garbage") << std::string(5000, 'x');
+    CHECK(unusable(directory.path / "garbage"));
+}
+
+void execute(const fs::path& file, const char* sql) {
+    sqlite3* database = nullptr;
+    CHECK(sqlite3_open(file.c_str(), &database) == SQLITE_OK);
+    CHECK(sqlite3_exec(database, sql, nullptr, nullptr, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_close(database) == SQLITE_OK);
+}
+
+void other_databases_are_left_alone() {
+    const Directory directory;
+    execute(directory.file(), "CREATE TABLE revisions (id TEXT)");
+    CHECK(chmod(directory.file().c_str(), 0644) == 0);
+    CHECK(unusable(directory.file()));
+    execute(directory.file(), "PRAGMA user_version = 1");
+    CHECK(unusable(directory.file()));
+    CHECK(mode_of(directory.file()) == 0644);
+}
+
+void newer_formats_are_refused() {
+    const Directory directory;
+    { const AuthStore store(directory.file()); }
+    execute(directory.file(), "PRAGMA user_version = 2");
+    CHECK(unusable(directory.file()));
+}
+
+void database_errors_deny() {
+    const Directory directory;
+    AuthStore store(directory.file());
+    const auto token = add(store, "alice");
+    execute(directory.file(), "ALTER TABLE users RENAME TO hidden");
+    CHECK(!store.allowed("alice"));
+    CHECK(!store.authenticate(token));
+    CHECK(fails(store.list_users(), AuthError::failed));
+    CHECK(fails(store.add_user("bob"), AuthError::failed));
+    CHECK(store.revoke_user("alice") == AuthError::failed);
+    execute(directory.file(), "ALTER TABLE hidden RENAME TO users");
+    CHECK(store.allowed("alice"));
+}
+
+// No lookup may be denied, and no change lost, because someone else is busy.
+void threads_and_processes_share_it() {
+    const Directory directory;
+    std::vector<std::unique_ptr<Process>> processes;
+    // The first ones also race to create the file.
+    for (const auto* name : {"p", "q", "r", "s"}) {
+        processes.push_back(std::make_unique<Process>(
+            std::vector<std::string>{"add-batch", directory.file(), name}));
+    }
+    AuthStore store(directory.file());
+    const auto token = add(store, "alice");
+    std::atomic<bool> done = false;
+    {
+        std::vector<std::jthread> threads;
+        for (int i = 0; i < 4; ++i) {
+            threads.emplace_back([&, i] {
+                (void)add(store, "thread" + std::to_string(i));
+                do {
+                    CHECK(store.allowed("alice"));
+                    CHECK(store.authenticate(token) == "alice");
+                } while (!done);
+            });
+        }
+        for (const auto& process : processes) {
+            CHECK(process->wait() == 0);
+        }
+        done = true;
+    }
+    CHECK(users(store).size() == 4 * batch + 4 + 1);
+}
+
+// Many processes creating the same file at once must all succeed.
+void creation_can_race() {
+    for (int round = 0; round < 10; ++round) {
+        const Directory directory;
+        std::vector<std::unique_ptr<Process>> processes;
+        for (int i = 0; i < 8; ++i) {
+            processes.push_back(std::make_unique<Process>(
+                std::vector<std::string>{"open", directory.file(), ""}));
+        }
+        for (const auto& process : processes) {
+            CHECK(process->wait() == 0);
+        }
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc == 4) {
+        return run_child(argv[1], argv[2], argv[3]);
+    }
+    const std::pair<std::string_view, void (*)()> tests[] = {
+#define TEST(name) {#name, name}
+        TEST(a_token_identifies_its_user),
+        TEST(anything_else_is_denied),
+        TEST(names_are_checked),
+        TEST(a_name_is_used_once),
+        TEST(other_processes_change_it),
+        TEST(files_are_private_and_hold_no_token),
+        TEST(unusable_files_are_refused),
+        TEST(other_databases_are_left_alone),
+        TEST(newer_formats_are_refused),
+        TEST(database_errors_deny),
+        TEST(threads_and_processes_share_it),
+        TEST(creation_can_race),
+#undef TEST
+    };
+    // An argument selects one test.
+    for (const auto& [name, run] : tests) {
+        if (argc < 2 || name == argv[1]) {
+            run();
+        }
+    }
+}
