@@ -35,6 +35,16 @@ target_link_libraries(tcli_sha256 PRIVATE OpenSSL::Crypto)
 add_library(tcli_client src/client.cpp)
 target_link_libraries(tcli_client PUBLIC tcli_protocol PRIVATE tcli_sha256)
 
+find_package(SQLite3 3.37 REQUIRED)
+# CMake 4.3 renamed the imported target.
+if(TARGET SQLite3::SQLite3)
+    set(tcli_sqlite SQLite3::SQLite3)
+else()
+    set(tcli_sqlite SQLite::SQLite3)
+endif()
+add_library(tcli_store src/store.cpp)
+target_link_libraries(tcli_store PUBLIC tcli_protocol tcli_sha256 PRIVATE ${tcli_sqlite})
+
 if(BUILD_TESTING)
     foreach(name protocol_tests conversation_tests)
         add_executable(${name} tests/${name}.cpp)
@@ -55,4 +65,10 @@ if(BUILD_TESTING)
     target_link_libraries(client_tests PRIVATE tcli_client tcli_sha256 tcli_test_support Threads::Threads)
     add_test(NAME client_tests COMMAND client_tests)
     set_tests_properties(client_tests PROPERTIES TIMEOUT 60)
+
+    # The store tests inject faults beneath SQLite, so they link it directly.
+    add_executable(store_tests tests/store_tests.cpp)
+    target_link_libraries(store_tests PRIVATE tcli_store ${tcli_sqlite} Threads::Threads ${CMAKE_DL_LIBS})
+    add_test(NAME store_tests COMMAND store_tests)
+    set_tests_properties(store_tests PROPERTIES TIMEOUT 60)
 endif()
