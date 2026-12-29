@@ -105,6 +105,13 @@ if(BUILD_TESTING)
     add_test(NAME tls_tests COMMAND tls_tests)
     set_tests_properties(tls_tests PROPERTIES TIMEOUT 60)
 
+    # The real client against a scripted server.
+    add_executable(program_tests tests/program_tests.cpp tests/support/certificates.cpp)
+    target_include_directories(program_tests PRIVATE tests/support)
+    target_link_libraries(program_tests PRIVATE tcli_tls tcli_protocol OpenSSL::SSL)
+    add_test(NAME program_tests COMMAND program_tests $<TARGET_FILE:tcli>)
+    set_tests_properties(program_tests PROPERTIES TIMEOUT 60)
+
     add_executable(auth_store_tests tests/auth_store_tests.cpp)
     target_link_libraries(auth_store_tests PRIVATE tcli_auth SQLite3::SQLite3 Threads::Threads)
     add_test(NAME auth_store_tests COMMAND auth_store_tests)
