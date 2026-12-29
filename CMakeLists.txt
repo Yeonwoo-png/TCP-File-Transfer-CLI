@@ -58,6 +58,9 @@ target_link_libraries(tcli PRIVATE tcli_client tcli_tls)
 add_executable(tcli-server apps/tcli_server.cpp)
 target_link_libraries(tcli-server PRIVATE tcli_server tcli_auth tcli_tls)
 
+add_executable(tcli-bench EXCLUDE_FROM_ALL tools/tcli_bench.cpp)
+target_link_libraries(tcli-bench PRIVATE tcli_client tcli_tls Threads::Threads)
+
 if(BUILD_TESTING)
     foreach(name protocol_tests conversation_tests)
         add_executable(${name} tests/${name}.cpp)

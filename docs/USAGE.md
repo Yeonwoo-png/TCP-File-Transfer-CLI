@@ -1,0 +1,59 @@
+# TCP Transfer CLI · Running it
+
+Two programs: `tcli-server` stores files and `tcli` is the interactive client. They speak the [V1 protocol](PROTOCOL.md) over TLS 1.3 only. Linux, a C++20 compiler, CMake 3.24, OpenSSL 3.0 and SQLite 3.37 or newer are required.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure --no-tests=error
+```
+
+## Try it on one machine
+
+```sh
+# A private certificate for localhost. Use a real one for real use.
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+    -keyout key.pem -out cert.pem -subj /CN=localhost -addext subjectAltName=DNS:localhost
+
+(umask 077; build/tcli-server user add alice --data ./data > alice.token)
+build/tcli-server serve --data ./data --cert cert.pem --key key.pem
+```
+
+In another terminal:
+
+```sh
+build/tcli --ca cert.pem --token-file alice.token localhost
+tcli> upload report.pdf
+tcli> list
+tcli> download report.pdf copy.pdf
+tcli> quit
+```
+
+`list` prints the size, revision ID and name of each file. Commands can also come from a pipe or file. The exit status is 0 only if every command succeeded.
+
+## Server
+
+- `--data DIR` holds everything: `store/` for files and their metadata, `auth.db` for users. Only the system user who runs the server can read it, so run the `user` commands as that user. One server at a time can use a directory.
+- `--cert` is the certificate chain, the server's own certificate first. `--key` is its unencrypted private key. Both are read at start, so restart to renew them.
+- `tcli-server --help` lists the limits and their defaults. 16 transfers with two 64 KiB buffers each hold at most 2 MiB of file data in memory.
+- Ctrl-C or SIGTERM stops accepting, drops incomplete transfers and finishes uploads that arrived completely. A second signal ends the process at once, which is safe for stored files.
+- To back up, stop the server and copy the whole directory. `store.db` and its `-wal` file belong together. The server refuses to start if the database is missing while its files exist.
+
+## Users and tokens
+
+- `user add NAME` prints a token once. Only its SHA-256 is stored. Each user sees only their own files.
+- `user revoke NAME` works while the server runs. New requests are refused at once, a transfer that was already admitted may finish, and idle sessions close within about 5 seconds.
+- A revoked name can never be used again, because a new user would inherit the old files. For the same reason a lost token cannot be replaced yet.
+
+## Client
+
+- The token comes from `--token-file`, `TCLI_TOKEN` or a hidden prompt. It is sent only after the server's certificate and host name are verified. There is no option to skip that.
+- Without `--ca` the system's certificate authorities are trusted. With it, only those in the file.
+- Files are never overwritten, on either side. A download appears under its name only after its checksum matches.
+- Ctrl-C cancels the running command and closes the connection. The next command opens a new one.
+- **Unknown outcome.** If the connection fails after a whole upload was sent, the server may or may not have published it. The client says so, shows the revision ID and never retries by itself. Run `list`: the same revision ID confirms the upload. If it is missing, the server may still be finishing.
+- Killing the client with SIGKILL can leave a `.tcli-*.part` file, which is safe to delete.
+
+## Not included
+
+No deletion, overwriting, resuming, shared files or token replacement. Real power loss, a disk filling up during an upload, and use between two machines have not been tested.
