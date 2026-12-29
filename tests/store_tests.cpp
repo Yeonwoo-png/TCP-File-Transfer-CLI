@@ -646,6 +646,23 @@ void test_database_faults_stop_recovery() {
     CHECK(content_of(store, "file49") == "content");
 }
 
+// A later version may keep files that this one would take for abandoned.
+void test_newer_formats_are_refused_untouched() {
+    TempRoot temp;
+    {
+        Store store(temp.store());
+        put(store, "a", "content");
+    }
+    std::ofstream(temp.store() / "objects" / std::string(32, 'a')) << "of a later version";
+    sqlite3* database = nullptr;
+    CHECK(sqlite3_open((temp.store() / "store.db").c_str(), &database) == SQLITE_OK);
+    CHECK(sqlite3_exec(database, "PRAGMA user_version = 2", nullptr, nullptr, nullptr) ==
+          SQLITE_OK);
+    CHECK(sqlite3_close(database) == SQLITE_OK);
+    CHECK(refuses_to_open(temp.store()));
+    CHECK(object_files(temp.store()).size() == 2);
+}
+
 ListResult page(Store& store, const std::optional<std::string>& cursor = std::nullopt,
                 std::string_view name_space = "alice") {
     auto result = store.list(name_space, List{cursor});
@@ -1247,6 +1264,7 @@ int main() {
     test_killed_publisher_recovers();
     test_recovery_keeps_what_it_cannot_explain();
     test_database_faults_stop_recovery();
+    test_newer_formats_are_refused_untouched();
     test_list_pages_every_entry_once();
     test_exactly_one_full_page_has_no_cursor();
     test_list_orders_by_bytes();

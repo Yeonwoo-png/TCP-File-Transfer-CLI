@@ -257,6 +257,13 @@ void login_opens_a_session_that_lists_and_leaves() {
     server.await(no_connections);
 }
 
+void a_disconnect_closes_the_session() {
+    Loopback server;
+    Raw peer(server, "alice");
+    peer.write(frame(Disconnect{}));
+    CHECK(peer.ended());
+}
+
 void refused_logins_close_the_session() {
     Loopback server;
     auto client = server.client();
@@ -523,6 +530,16 @@ void bad_requests_leave_the_session_usable() {
     CHECK(peer.expect() == error("INVALID_NAME"));
     CHECK(peer.ask(List{}) == Message{ListResult{}});
     CHECK(server.server().stats().peak_payload_buffers == 0);
+}
+
+void a_full_disk_leaves_the_session_usable() {
+    Limits limits;
+    limits.max_file_size = INT64_MAX;
+    Loopback server(with(limits));
+    Raw peer(server, "alice");
+    CHECK(peer.ask(Upload{"a", INT64_MAX}) == error("NO_SPACE"));
+    CHECK(peer.ask(List{}) == Message{ListResult{}});
+    (void)peer.start_upload("a", 1); // The name is free again.
 }
 
 void broken_framing_closes_the_session() {
@@ -1384,6 +1401,7 @@ int main() {
     install_faulty_vfs();
 
     login_opens_a_session_that_lists_and_leaves();
+    a_disconnect_closes_the_session();
     refused_logins_close_the_session();
     a_fixed_user_needs_no_login();
     an_invalid_limit_is_refused();
@@ -1405,6 +1423,7 @@ int main() {
     }
 
     bad_requests_leave_the_session_usable();
+    a_full_disk_leaves_the_session_usable();
     broken_framing_closes_the_session();
     early_bytes_close_the_session();
 

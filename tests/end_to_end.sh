@@ -377,8 +377,14 @@ if command -v sqlite3 >/dev/null; then
     exec 4>&-
     wait $asker
     check "list confirms it by revision" has "Confirmed: late was published." log
+
+    sqlite3 data/auth.db 'ALTER TABLE users RENAME TO hidden'
+    client alice <<<list >log 2>&1
+    check "an unusable user database denies access" has "login: FORBIDDEN" log
+    check "the server logs why" eventually has "user database, access denied" server.log
+    sqlite3 data/auth.db 'ALTER TABLE hidden RENAME TO users'
 else
-    echo "SKIPPED: the unknown outcome needs the sqlite3 command"
+    echo "SKIPPED: unknown outcomes and database failures need the sqlite3 command"
 fi
 stop
 "$bin/tcli-server" user list --data mistyped >log 2>&1

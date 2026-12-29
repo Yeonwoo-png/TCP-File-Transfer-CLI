@@ -8,7 +8,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
-To treat compiler warnings as errors, configure with `-DCMAKE_COMPILE_WARNING_AS_ERROR=ON`. The tests also use `bash` and the `openssl` command. Without the `sqlite3` command, the end-to-end test skips the unknown-outcome checks and says so.
+To treat compiler warnings as errors, configure with `-DCMAKE_COMPILE_WARNING_AS_ERROR=ON`. The tests also use `bash` and the `openssl` command. Without the `sqlite3` command, the end-to-end test skips the checks of unknown outcomes and database failures and says so.
 
 ## Try it on one machine
 
