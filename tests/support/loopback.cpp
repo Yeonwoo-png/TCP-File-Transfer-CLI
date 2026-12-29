@@ -19,18 +19,28 @@ using namespace std::literals;
 void Gate::close() {
     const std::lock_guard lock(mutex_);
     closed_ = true;
+    bypassed_ = false;
+}
+
+void Gate::hold_only_waiting() {
+    const std::lock_guard lock(mutex_);
+    bypassed_ = true;
 }
 
 void Gate::open() {
     {
         const std::lock_guard lock(mutex_);
         closed_ = false;
+        bypassed_ = false;
     }
     changed_.notify_all();
 }
 
 void Gate::pass() {
     std::unique_lock lock(mutex_);
+    if (bypassed_) {
+        return;
+    }
     ++waiting_;
     changed_.notify_all();
     changed_.wait(lock, [&] { return !closed_; });

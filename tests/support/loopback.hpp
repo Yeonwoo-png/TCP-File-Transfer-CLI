@@ -23,6 +23,7 @@ class Gate {
 public:
     void close();
     void open();
+    void hold_only_waiting(); // Whoever waits stays, and later callers walk past.
     void pass();
     void await_arrivals(int count); // Waits until this many callers stand at the closed gate.
 
@@ -30,6 +31,7 @@ private:
     std::mutex mutex_;
     std::condition_variable changed_;
     bool closed_ = false;
+    bool bypassed_ = false;
     int waiting_ = 0;
 };
 

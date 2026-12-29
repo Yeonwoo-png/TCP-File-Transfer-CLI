@@ -69,7 +69,8 @@ void Server::Loop::finish_jobs() {
     for (auto& completion : workers.take_completions()) {
         Completion done(std::move(completion)); // Settled at the end of each turn.
         const auto place = operations.find(done.id.operation);
-        if (place != operations.end()) {
+        // Both IDs have to match, although the server never reuses either.
+        if (place != operations.end() && place->second->id == done.id) {
             auto& operation = *place->second;
             operation.job = Operation::Job::none;
             (this->*operation.handler)(operation, done);

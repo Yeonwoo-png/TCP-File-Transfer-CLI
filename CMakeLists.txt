@@ -112,4 +112,15 @@ if(BUILD_TESTING)
     # The real programs, over TLS. Needs bash and the openssl command.
     add_test(NAME end_to_end COMMAND ${CMAKE_SOURCE_DIR}/tests/end_to_end.sh ${CMAKE_BINARY_DIR})
     set_tests_properties(end_to_end PROPERTIES TIMEOUT 120)
+
+    # These tests hold the store's own reads and writes, and watch, delay and forge what
+    # passes between the event loop and its workers. The server itself has no hooks for that.
+    add_executable(concurrency_tests tests/concurrency_tests.cpp)
+    target_link_libraries(concurrency_tests PRIVATE tcli_test_server)
+    target_link_options(concurrency_tests PRIVATE
+        -Wl,--wrap=read,--wrap=write,--wrap=eventfd_write
+        -Wl,--wrap=_ZN4tcli7Workers10try_submitENS_5JobIdERNS_4WorkE
+        -Wl,--wrap=_ZN4tcli7Workers16take_completionsEv)
+    add_test(NAME concurrency_tests COMMAND concurrency_tests)
+    set_tests_properties(concurrency_tests PROPERTIES TIMEOUT 60)
 endif()
