@@ -47,7 +47,7 @@ A `Conversation` records where one connection stands. Client and server run the 
 | download_body | Last digest byte from the server | idle |
 | awaiting_list_result | Server LIST_RESULT or ERROR | idle |
 
-Every other frame, including any frame during a body, breaks V1. A rejected frame is recoverable only as a new request at idle. Closing is the only way to cancel a pending upload or a body in progress, so `send` refuses CANCEL while an upload waits for READY. A conversation starts unauthenticated. A loopback harness that injects an identity uses `Conversation::authenticated`, which starts at idle. T3 connects this table to sockets. The server's configured file maximum stays in `Decoder` until server admission exists.
+Every other frame, including any frame during a body, breaks V1. A rejected frame is recoverable only as a new request at idle. Closing is the only way to cancel a pending upload or a body in progress, so `send` refuses CANCEL while an upload waits for READY. A conversation starts unauthenticated. A loopback harness that injects an identity uses `Conversation::authenticated`, which starts at idle. The client and the server connect this table to their sockets. The server passes its configured file maximum to `Decoder`.
 
 ## P2 · Storage contract
 

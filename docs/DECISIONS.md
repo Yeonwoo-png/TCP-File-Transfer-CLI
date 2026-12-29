@@ -54,7 +54,7 @@ If publication is possible and the final reply is lost, report an unknown outcom
 - Pause publication, disconnect and reconnect. An early LIST without the revision must leave the outcome unknown. Resume publication and verify that LIST returns the exact ID from READY.
 - Reject an upload with a bad digest, then publish a new upload under the same name. The new ID must differ and must never confirm the earlier attempt.
 
-**Still open.** Whether the client should persist pending revision IDs across CLI restarts.
+**Settled · 28 December 2026.** The client prints a pending revision ID and keeps it for the CLI session only. It is not saved to disk.
 
 ## 005 · File size in JSON metadata
 
@@ -180,7 +180,7 @@ Start with two reusable application payload buffers per active transfer. The aim
 - Stall a download receiver, then resume it. Check that read-ahead stops at two buffers and that the downloaded bytes and digest match across a short final buffer.
 - Disconnect during pending disk I/O. Verify that cleanup cannot recycle a buffer still in use.
 
-**Proposed sizing.** Two 64 KiB buffers would use 128 KiB of payload capacity per active transfer. This excludes TLS, socket buffers and other overhead. Buffer size and the numeric transfer limit remain open.
+**Sizing, settled 28 December 2026.** By default a buffer holds 64 KiB and 16 transfers can be active, so one transfer uses 128 KiB of payload capacity and all of them 2 MiB. This excludes TLS, socket buffers and other overhead. Both are server options.
 
 ## 012 · Allocate transfer buffers on demand
 
