@@ -24,7 +24,32 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+
+namespace {
+
+mode_t unsyncable_type = 0; // S_IFREG or S_IFDIR.
+
+int synchronize(long call, int fd) {
+    struct stat file{};
+    if (unsyncable_type != 0 && fstat(fd, &file) == 0 &&
+        (file.st_mode & S_IFMT) == unsyncable_type) {
+        errno = EIO;
+        return -1;
+    }
+    return static_cast<int>(syscall(call, fd));
+}
+
+} // namespace
+
+// These replace the C library's, for a disk that cannot keep a file or a directory.
+extern "C" int fsync(int fd) {
+    return synchronize(SYS_fsync, fd);
+}
+extern "C" int fdatasync(int fd) {
+    return synchronize(SYS_fdatasync, fd);
+}
 
 namespace {
 
@@ -836,6 +861,27 @@ void local_write_failure_leaves_nothing() {
     CHECK(dir.entries() == 0);
 }
 
+// A download that a power loss could undo is not reported as saved.
+void unsynchronized_downloads_are_not_saved() {
+    const auto kind_when = [](mode_t type, const fs::path& destination) {
+        Session session([](Peer& peer) {
+            offer(peer, {"a", 3, "r1"});
+            peer.write("abc" + std::string(abc_digest));
+            (void)peer.rest();
+        });
+        unsyncable_type = type;
+        const auto outcome = session->download("a", destination);
+        unsyncable_type = 0;
+        return outcome.kind;
+    };
+    TempDir dir;
+    CHECK(kind_when(S_IFREG, dir.path / "a") == DownloadOutcome::failed);
+    CHECK(dir.entries() == 0);
+    CHECK(kind_when(S_IFDIR, dir.path / "b") == DownloadOutcome::failed);
+    CHECK(fs::exists(dir.path / "b")); // Synchronizing helps only once the name is there.
+    CHECK(kind_when(0, dir.path / "c") == DownloadOutcome::saved);
+}
+
 // The server's name is never part of a local path. A usable but different name means the
 // server offered another file.
 void server_filename_never_reaches_the_disk() {
@@ -888,5 +934,6 @@ int main() {
     broken_downloads_leave_nothing();
     busy_download_can_be_cancelled();
     local_write_failure_leaves_nothing();
+    unsynchronized_downloads_are_not_saved();
     server_filename_never_reaches_the_disk();
 }

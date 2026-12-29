@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <csignal>
 #include <cstdlib>
 #include <fstream>
@@ -17,10 +18,33 @@
 
 #include <spawn.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <sqlite3.h>
+
+namespace {
+
+bool disk_fails = false;
+
+int synchronize(long call, int fd) {
+    if (disk_fails) {
+        errno = EIO;
+        return -1;
+    }
+    return static_cast<int>(syscall(call, fd));
+}
+
+} // namespace
+
+// These replace the C library's, also for SQLite.
+extern "C" int fsync(int fd) {
+    return synchronize(SYS_fsync, fd);
+}
+extern "C" int fdatasync(int fd) {
+    return synchronize(SYS_fdatasync, fd);
+}
 
 namespace {
 
@@ -312,6 +336,20 @@ void newer_formats_are_refused() {
     CHECK(unusable(directory.file()));
 }
 
+// Otherwise a power loss could bring a revoked user back.
+void changes_that_cannot_reach_the_disk_are_not_confirmed() {
+    const Directory directory;
+    AuthStore store(directory.file());
+    (void)add(store, "alice");
+    disk_fails = true;
+    CHECK(store.revoke_user("alice") == AuthError::failed);
+    CHECK(fails(store.replace_token("alice"), AuthError::failed));
+    CHECK(fails(store.add_user("bob"), AuthError::failed));
+    disk_fails = false;
+    CHECK(!store.revoke_user("alice"));
+    CHECK((users(store) == std::vector<User>{{"alice", true}}));
+}
+
 void database_errors_deny() {
     const Directory directory;
     std::vector<std::string> lines;
@@ -433,6 +471,7 @@ int main(int argc, char** argv) {
         TEST(other_databases_are_left_alone),
         TEST(newer_formats_are_refused),
         TEST(a_lost_database_is_not_replaced),
+        TEST(changes_that_cannot_reach_the_disk_are_not_confirmed),
         TEST(database_errors_deny),
         TEST(threads_and_processes_share_it),
         TEST(creation_can_race),
