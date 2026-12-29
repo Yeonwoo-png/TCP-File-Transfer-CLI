@@ -65,7 +65,7 @@ add_executable(tcli-bench EXCLUDE_FROM_ALL tools/tcli_bench.cpp apps/connect.cpp
 target_link_libraries(tcli-bench PRIVATE tcli_client tcli_tls Threads::Threads)
 
 if(BUILD_TESTING)
-    foreach(name protocol_tests conversation_tests)
+    foreach(name protocol_tests previous_codec_tests conversation_tests)
         add_executable(${name} tests/${name}.cpp)
         target_link_libraries(${name} PRIVATE tcli_protocol)
         add_test(NAME ${name} COMMAND ${name})
