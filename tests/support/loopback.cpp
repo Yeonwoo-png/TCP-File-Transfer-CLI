@@ -52,7 +52,7 @@ void Gate::await_arrivals(int count) {
     CHECK(changed_.wait_for(lock, 10s, [&] { return waiting_ >= count; }));
 }
 
-std::optional<std::string> FakeIdentities::authenticate(std::string_view token) {
+std::optional<Identity> FakeIdentities::authenticate(std::string_view token) {
     login.pass();
     constexpr auto prefix = "token-"sv;
     if (!token.starts_with(prefix)) {
@@ -60,10 +60,11 @@ std::optional<std::string> FakeIdentities::authenticate(std::string_view token) 
     }
     const std::lock_guard lock(mutex_);
     std::string user(token.substr(prefix.size()));
-    return revoked_.contains(user) ? std::nullopt : std::optional(user);
+    return revoked_.contains(user) ? std::nullopt : std::optional(Identity{user, {}});
 }
 
-bool FakeIdentities::allowed(std::string_view user) {
+bool FakeIdentities::allowed(const Identity& identity) {
+    const auto& user = identity.user;
     (user == "held" ? held : admission).pass();
     const std::lock_guard lock(mutex_);
     checked_.emplace(user);

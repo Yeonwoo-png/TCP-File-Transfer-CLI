@@ -48,7 +48,7 @@ Server::Loop::Connection::Connection(std::uint64_t number, std::unique_ptr<Trans
 #ifdef TCLI_LOOPBACK_IDENTITY
     if (limits.fixed_user) {
         conversation = Conversation::authenticated(Role::server);
-        user = *limits.fixed_user;
+        identity.user = *limits.fixed_user;
         logged_in = true;
     }
 #endif

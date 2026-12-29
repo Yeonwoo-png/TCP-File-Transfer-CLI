@@ -277,7 +277,41 @@ check "and removes its temporary file" bash -c '! ls -A out | grep -q "^\.tcli-"
 echo list | TCLI_TOKEN=$(cat alice.token) "$bin/tcli" --ca ca.pem localhost "$port" >/dev/full 2>log
 check "a full output is an error" [ $? = 1 ]
 "$bin/tcli-server" user add dave --data data >/dev/full 2>log
-check "a token that cannot be printed is not lost" bash -c '[ $0 = 1 ] && grep -qE "[0-9a-f]{64}" log' $?
+check "a token that cannot be printed is an error" [ $? = 1 ]
+check "which does not hold the token" bash -c '! grep -qE "[0-9a-f]{64}" log'
+check "but says how to get another" has "user replace-token dave" log
+
+# A replaced token. The old and the new session belong to the same user.
+
+"$bin/tcli-server" user replace-token dave --data data >dave.token 2>/dev/null
+(printf 'upload other.txt kept\n' | client dave) >log 2>&1
+check "the replacement works" has "Uploaded kept" log
+for session in old new; do
+    rm -f commands.$session
+    mkfifo commands.$session
+done
+client dave <commands.old >old.log 2>&1 &
+exec 4>commands.old
+echo 'list' >&4
+eventually has kept old.log
+cp dave.token before.token
+"$bin/tcli-server" user replace-token dave --data data >dave.token 2>/dev/null
+client dave <commands.new >new.log 2>&1 &
+exec 5>commands.new
+echo 'list' >&5
+check "the new token sees the old files" eventually has kept new.log
+only_one() { [ "$(tcp_connections)" = 1 ]; }
+check "the session with the old token is closed" eventually only_one
+printf 'upload other.txt again\n' >&5
+check "the session with the new token goes on" eventually has "Uploaded again" new.log
+check "without a new connection" lacks "connection is closed" new.log
+exec 4>&- 5>&-
+wait %+ %- 2>/dev/null
+echo list | client before >log 2>&1
+check "the old token is refused" has "login: FORBIDDEN" log
+check "a revoked user gets no new token" bash -c "! '$bin/tcli-server' user replace-token bob --data data >/dev/null 2>&1"
+no_connections() { [ "$(tcp_connections)" = 0 ]; }
+eventually no_connections
 
 # Revocation during a transfer. Pausing the client keeps the upload open meanwhile.
 
@@ -293,8 +327,7 @@ eventually grown
 kill -STOP $uploader
 check "the upload is still open" staging
 "$bin/tcli-server" user revoke carol --data data >/dev/null
-one_left() { [ "$(tcp_connections)" = 1 ]; }
-check "revocation closes only the idle session" eventually one_left
+check "revocation closes only the idle session" eventually only_one
 kill -CONT $uploader
 wait $uploader
 check "an admitted upload finishes after revocation" has "Uploaded admitted" log

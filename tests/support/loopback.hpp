@@ -38,8 +38,8 @@ private:
 // The token "token-alice" belongs to alice, unless she was revoked.
 class FakeIdentities final : public Identities {
 public:
-    std::optional<std::string> authenticate(std::string_view token) override;
-    bool allowed(std::string_view user) override;
+    std::optional<Identity> authenticate(std::string_view token) override;
+    bool allowed(const Identity& identity) override;
 
     void revoke(std::string_view user);
     void restore(std::string_view user);

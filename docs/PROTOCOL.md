@@ -48,7 +48,8 @@ Numbers below are decimal. Each message has a UTF-8 JSON object. Use the two byt
 
 ## Errors
 
-- **Recoverable at a known boundary.** Send ERROR and accept another request. Codes include INVALID_REQUEST, INVALID_NAME, NAME_BUSY, ALREADY_EXISTS, NOT_FOUND, TOO_LARGE, NO_SPACE, FORBIDDEN, INVALID_CURSOR and SERVER_BUSY. Malformed JSON inside a fully consumed request with a valid header falls here.
+- **Recoverable at a known boundary.** Send ERROR and accept another request. Codes include INVALID_REQUEST, INVALID_NAME, NAME_BUSY, ALREADY_EXISTS, NOT_FOUND, TOO_LARGE, NO_SPACE, INVALID_CURSOR and SERVER_BUSY. Malformed JSON inside a fully consumed request with a valid header falls here.
+- **Denied.** Send ERROR with FORBIDDEN, then close. This answers a failed AUTH, and any request after the user was revoked or the token replaced. A transfer that was already admitted may finish first.
 - **Fatal.** Close on bad magic or version, nonzero V1 flags, unknown message type, oversized metadata, truncated content, unexpected transfer state, timeout, an I/O failure inside a raw stream or digest mismatch. Do not inject an ERROR frame into raw file bytes. A digest mismatch always takes precedence over STORE_FAILED. Close and discard the failed upload without interpreting trailing bytes as commands.
 - **After successful verification.** Return ERROR with STORE_FAILED only for a definitive storage failure with intact framing. If the commit outcome is uncertain, close and reconcile. Never assert a definitive failure based solely on a lost response.
 

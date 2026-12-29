@@ -44,11 +44,21 @@ public:
             sqlite3_bind_blob64(statement_, index, digest.data(), digest.size(), SQLITE_STATIC));
     }
 
+    Statement& bind_blob(int index, std::string_view bytes) {
+        return note(
+            sqlite3_bind_blob64(statement_, index, bytes.data(), bytes.size(), SQLITE_STATIC));
+    }
+
     // SQLITE_ROW, SQLITE_DONE or an error.
     int step() { return status_ == SQLITE_OK ? sqlite3_step(statement_) : status_; }
 
     std::string text(int column) {
         const auto* bytes = reinterpret_cast<const char*>(sqlite3_column_text(statement_, column));
+        const auto size = static_cast<std::size_t>(sqlite3_column_bytes(statement_, column));
+        return bytes ? std::string(bytes, size) : std::string();
+    }
+    std::string blob(int column) {
+        const auto* bytes = static_cast<const char*>(sqlite3_column_blob(statement_, column));
         const auto size = static_cast<std::size_t>(sqlite3_column_bytes(statement_, column));
         return bytes ? std::string(bytes, size) : std::string();
     }
@@ -238,6 +248,33 @@ std::variant<std::string, AuthError> AuthStore::add_user(std::string_view name) 
     return AuthError::failed;
 }
 
+std::variant<std::string, AuthError> AuthStore::replace_token(std::string_view name) {
+    if (!valid_name(name)) {
+        return AuthError::invalid_name;
+    }
+    auto token = make_token();
+    const auto hash = hash_of(token);
+    const std::lock_guard lock(mutex_);
+    // One statement, so that it cannot undo a revocation made by another process meanwhile.
+    Statement update(database_.get(),
+                     "UPDATE users SET token_hash = ?2 WHERE name = ?1 AND revoked = 0");
+    if (update.bind(1, name).bind(2, hash).step() != SQLITE_DONE) {
+        return AuthError::failed;
+    }
+    if (sqlite3_changes(database_.get()) == 1) {
+        return token;
+    }
+    Statement select(database_.get(), "SELECT 1 FROM users WHERE name = ?1");
+    switch (select.bind(1, name).step()) {
+    case SQLITE_ROW:
+        return AuthError::revoked;
+    case SQLITE_DONE:
+        return AuthError::not_found;
+    default:
+        return AuthError::failed;
+    }
+}
+
 std::optional<AuthError> AuthStore::revoke_user(std::string_view name) {
     if (!valid_name(name)) {
         return AuthError::invalid_name;
@@ -267,21 +304,22 @@ std::variant<std::vector<User>, AuthError> AuthStore::list_users() {
     return users;
 }
 
-std::optional<std::string> AuthStore::authenticate(std::string_view token) {
+std::optional<Identity> AuthStore::authenticate(std::string_view token) {
     const auto hash = hash_of(token);
     const std::lock_guard lock(mutex_);
     Statement select(database_.get(),
-                     "SELECT name FROM users WHERE token_hash = ?1 AND revoked = 0");
+                     "SELECT name, token_hash FROM users WHERE token_hash = ?1 AND revoked = 0");
     if (select.bind(1, hash).step() != SQLITE_ROW) {
         return std::nullopt;
     }
-    return select.text(0);
+    return Identity{select.text(0), select.blob(1)};
 }
 
-bool AuthStore::allowed(std::string_view user) {
+bool AuthStore::allowed(const Identity& identity) {
     const std::lock_guard lock(mutex_);
-    Statement select(database_.get(), "SELECT 1 FROM users WHERE name = ?1 AND revoked = 0");
-    return select.bind(1, user).step() == SQLITE_ROW;
+    Statement select(database_.get(),
+                     "SELECT 1 FROM users WHERE name = ?1 AND token_hash = ?2 AND revoked = 0");
+    return select.bind(1, identity.user).bind_blob(2, identity.credential).step() == SQLITE_ROW;
 }
 
 } // namespace tcli

@@ -40,6 +40,10 @@ public:
     // Returns the user's token. This is the only time it can be seen.
     [[nodiscard]] std::variant<std::string, AuthError> add_user(std::string_view name);
 
+    // Returns a new token and keeps the user's files. The old one, and every session that
+    // logged in with it, is denied from now on. A revoked user stays revoked.
+    [[nodiscard]] std::variant<std::string, AuthError> replace_token(std::string_view name);
+
     // Empty on success, and also if the user was already revoked.
     [[nodiscard]] std::optional<AuthError> revoke_user(std::string_view name);
 
@@ -47,8 +51,8 @@ public:
     [[nodiscard]] std::variant<std::vector<User>, AuthError> list_users();
 
     // Any database error denies access.
-    [[nodiscard]] std::optional<std::string> authenticate(std::string_view token) override;
-    [[nodiscard]] bool allowed(std::string_view user) override;
+    [[nodiscard]] std::optional<Identity> authenticate(std::string_view token) override;
+    [[nodiscard]] bool allowed(const Identity& identity) override;
 
 private:
     struct Close {

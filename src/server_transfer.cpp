@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <new>
+#include <set>
 #include <type_traits>
 
 namespace tcli {
@@ -9,7 +10,7 @@ namespace {
 
 // What jobs return. A job that throws returns nothing, and what it owned is already gone.
 struct LoggedIn {
-    std::optional<std::string> user;
+    std::optional<Identity> identity;
 };
 struct Checked {
     bool allowed;
@@ -24,7 +25,7 @@ struct Admitted {
     std::variant<StoreError, T> resource = StoreError::failed;
 };
 struct Swept {
-    std::vector<std::string> revoked;
+    std::vector<Identity> denied;
 };
 struct Published {
     std::optional<StoreError> error;
@@ -165,10 +166,10 @@ void Server::Loop::logged_in(Operation& operation, Completion& done) {
     auto* const result = done.result.get_if<LoggedIn>();
     if (!result) {
         connection->broken = true;
-    } else if (!result->user) {
+    } else if (!result->identity) {
         forbid(*connection);
     } else {
-        connection->user = std::move(*result->user);
+        connection->identity = std::move(*result->identity);
         connection->logged_in = true;
         reply(*connection, Success{});
     }
@@ -178,7 +179,7 @@ void Server::Loop::logged_in(Operation& operation, Completion& done) {
 void Server::Loop::refuse(Connection& connection, std::string_view code) {
     auto& operation = begin_operation(connection);
     operation.refusal = code;
-    auto job = [&users = identities, user = connection.user] { return Checked{users.allowed(user)}; };
+    auto job = [&users = identities, identity = connection.identity] { return Checked{users.allowed(identity)}; };
     submit(operation, std::move(job), &Loop::checked);
 }
 
@@ -201,11 +202,11 @@ void Server::Loop::checked(Operation& operation, Completion& done) {
 }
 
 void Server::Loop::list(Connection& connection, List request) {
-    auto job = [&users = identities, &files = store, user = connection.user, request = std::move(request)] {
+    auto job = [&users = identities, &files = store, identity = connection.identity, request = std::move(request)] {
         Listed result;
-        result.allowed = users.allowed(user);
+        result.allowed = users.allowed(identity);
         if (result.allowed) {
-            result.page = files.list(user, request);
+            result.page = files.list(identity.user, request);
         }
         return result;
     };
@@ -233,16 +234,17 @@ void Server::Loop::listed(Operation& operation, Completion& done) {
     drive(*connection);
 }
 
-// Close the idle sessions of revoked users. The others are refused at their next request.
+// Close the idle sessions of revoked users and replaced tokens. The others are refused at
+// their next request.
 void Server::Loop::sweep() {
-    std::unordered_set<std::string> users;
+    std::set<Identity> sessions;
     for (const auto& [id, connection] : connections) {
         if (connection->logged_in && connection->conversation.phase() == Phase::idle) {
-            users.insert(connection->user);
+            sessions.insert(connection->identity);
         }
     }
     next_sweep = Clock::now() + limits.revocation_sweep;
-    if (users.empty()) {
+    if (sessions.empty()) {
         return;
     }
     sweeping = true;
@@ -250,11 +252,11 @@ void Server::Loop::sweep() {
     auto operation = std::make_unique<Operation>();
     operation->id = id;
     auto& started = *operations.emplace(id.operation, std::move(operation)).first->second;
-    auto job = [&authority = identities, users = std::move(users)] {
+    auto job = [&authority = identities, sessions = std::move(sessions)] {
         Swept result;
-        for (const auto& user : users) {
-            if (!authority.allowed(user)) {
-                result.revoked.push_back(user);
+        for (const auto& identity : sessions) {
+            if (!authority.allowed(identity)) {
+                result.denied.push_back(identity);
             }
         }
         return result;
@@ -273,7 +275,8 @@ void Server::Loop::swept(Operation& operation, Completion& done) {
     std::vector<std::uint64_t> ids;
     for (const auto& [id, connection] : connections) {
         if (connection->logged_in && connection->conversation.phase() == Phase::idle &&
-            connection->output.empty() && std::ranges::find(result->revoked, connection->user) != result->revoked.end()) {
+            connection->output.empty() &&
+            std::ranges::find(result->denied, connection->identity) != result->denied.end()) {
             ids.push_back(id);
         }
     }
@@ -293,18 +296,18 @@ void Server::Loop::admit_transfer(Connection& connection, Request request, Opera
     auto& operation = begin_operation(connection);
     operation.transfer = std::make_unique<Transfer>();
     ++counters.transfers;
-    auto job = [&users = identities, &files = store, user = connection.user, request = std::move(request)] {
+    auto job = [&users = identities, &files = store, identity = connection.identity, request = std::move(request)] {
         Admitted<T> result;
-        result.allowed = users.allowed(user);
+        result.allowed = users.allowed(identity);
         if (result.allowed) {
             const auto take = [&](auto&& found) {
                 std::visit([&](auto& value) { result.resource.template emplace<std::decay_t<decltype(value)>>(std::move(value)); },
                            found);
             };
             if constexpr (std::is_same_v<T, StagedUpload>) {
-                take(files.begin_upload(user, request));
+                take(files.begin_upload(identity.user, request));
             } else {
-                take(files.open(user, request.filename));
+                take(files.open(identity.user, request.filename));
             }
         }
         return result;

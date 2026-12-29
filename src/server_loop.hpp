@@ -16,7 +16,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -130,7 +129,7 @@ struct Server::Loop {
         std::unique_ptr<Transport> transport;
         Conversation conversation;
         Decoder decoder;
-        std::string user; // Empty before login.
+        Identity identity; // Empty before login.
         std::uint64_t operation = 0;
         std::string output; // One control frame, or the digest that ends a download.
         std::size_t sent = 0;

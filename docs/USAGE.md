@@ -45,7 +45,8 @@ tcli> quit
 
 - `user add NAME` prints a token once. Only its SHA-256 is stored. Each user sees only their own files.
 - `user revoke NAME` works while the server runs. New requests are refused at once, a transfer that was already admitted may finish, and idle sessions close within about 5 seconds.
-- A revoked name can never be used again, because a new user would inherit the old files. For the same reason a lost token cannot be replaced yet.
+- `user replace-token NAME` prints a new token for a lost or exposed one and keeps the user's files. It also works while the server runs. The old token stops working at once, and sessions that logged in with it end as if the user were revoked. Restart a server that was started before this command existed, because it does not end such sessions.
+- A revoked name can never be used again, because a new user would inherit the old files. A revoked user cannot get a new token either.
 
 ## Client
 
@@ -58,4 +59,4 @@ tcli> quit
 
 ## Not included
 
-No deletion, overwriting, resuming, shared files or token replacement. Real power loss, a disk filling up during an upload, and use between two machines have not been tested.
+No deletion, overwriting, resuming or shared files. Real power loss, a disk filling up during an upload, and use between two machines have not been tested.

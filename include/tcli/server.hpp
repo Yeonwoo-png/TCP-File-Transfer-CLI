@@ -26,7 +26,7 @@ struct Limits {
     std::chrono::milliseconds idle_timeout{300'000};
     // How long a client may stall an exchange. Waiting for the server's disk does not count.
     std::chrono::milliseconds transfer_timeout{60'000};
-    // How often idle sessions of revoked users are looked for.
+    // How often idle sessions of revoked users and replaced tokens are looked for.
     std::chrono::milliseconds revocation_sweep{5'000};
 #ifdef TCLI_LOOPBACK_IDENTITY
     // Every connection starts as this user, without AUTH. Compiled only into test support.

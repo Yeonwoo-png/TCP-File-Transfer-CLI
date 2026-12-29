@@ -36,6 +36,7 @@ constexpr std::string_view usage =
     "Usage:\n"
     "  tcli-server serve --data DIR --cert FILE --key FILE [options]\n"
     "  tcli-server user add NAME --data DIR       create a user and print the token once\n"
+    "  tcli-server user replace-token NAME --data DIR   print a new token, the old one stops working\n"
     "  tcli-server user revoke NAME --data DIR    deny a user for good, also while serving\n"
     "  tcli-server user list --data DIR\n"
     "\n"
@@ -276,8 +277,9 @@ int manage_users(Arguments& arguments) {
     const auto& words = arguments.words;
     const auto action = words.size() > 1 ? words[1] : "";
     const std::size_t expected = action == "list" ? 2 : 3;
-    if ((action != "add" && action != "revoke" && action != "list") || words.size() != expected) {
-        throw UsageError("user takes add NAME, revoke NAME or list");
+    if ((action != "add" && action != "replace-token" && action != "revoke" && action != "list") ||
+        words.size() != expected) {
+        throw UsageError("user takes add NAME, replace-token NAME, revoke NAME or list");
     }
     const fs::path data = arguments.require("--data");
     arguments.finish();
@@ -288,16 +290,18 @@ int manage_users(Arguments& arguments) {
     }
     AuthStore users(data / "auth.db");
 
-    if (action == "add") {
-        const auto added = users.add_user(words[2]);
-        if (const auto* error = std::get_if<AuthError>(&added)) {
+    if (action == "add" || action == "replace-token") {
+        const auto created = action == "add" ? users.add_user(words[2]) : users.replace_token(words[2]);
+        if (const auto* error = std::get_if<AuthError>(&created)) {
+            if (*error == AuthError::failed && action == "replace-token") {
+                throw std::runtime_error("the user database failed. The old token may not work any "
+                                         "more. Run user replace-token again");
+            }
             throw std::runtime_error(explain(*error));
         }
-        const auto& token = std::get<std::string>(added);
-        if (!(std::cout << token << std::endl)) {
-            // The user exists now and this is the only copy of the token.
-            std::cerr << "Cannot write to standard output. The token is " << token << '\n';
-            return 1;
+        if (!(std::cout << std::get<std::string>(created) << std::endl)) {
+            throw std::runtime_error("cannot write the token to standard output. It is lost. Get "
+                                     "another with user replace-token " + words[2]);
         }
         std::cerr << "Keep this token. It cannot be shown again.\n";
     } else if (action == "revoke") {
