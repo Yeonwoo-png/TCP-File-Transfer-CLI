@@ -20,7 +20,7 @@ enum class AuthError {
     already_exists, // This user has a token.
     revoked,        // A new user with this name would inherit the old files.
     not_found,
-    failed          // The database failed. list_users tells whether the change was made.
+    failed // The database failed. list_users tells whether the change was made.
 };
 
 struct User {

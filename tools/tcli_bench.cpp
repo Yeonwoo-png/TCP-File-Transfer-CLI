@@ -16,9 +16,7 @@
 #include <thread>
 #include <vector>
 
-#include <netdb.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include "../apps/connect.hpp"
 
 #include <tcli/client.hpp>
 #include <tcli/tls_transport.hpp>
@@ -36,28 +34,9 @@ struct Target {
     std::string token;
 };
 
-int connect_socket(const Target& target) {
-    addrinfo hints{};
-    hints.ai_socktype = SOCK_STREAM;
-    addrinfo* found = nullptr;
-    if (const int error = getaddrinfo(target.host.c_str(), target.port.c_str(), &hints, &found)) {
-        throw std::runtime_error(gai_strerror(error));
-    }
-    const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(found, freeaddrinfo);
-    for (const auto* place = found; place != nullptr; place = place->ai_next) {
-        const int fd = ::socket(place->ai_family, place->ai_socktype | SOCK_CLOEXEC, place->ai_protocol);
-        if (fd >= 0 && ::connect(fd, place->ai_addr, place->ai_addrlen) == 0) {
-            return fd;
-        }
-        if (fd >= 0) {
-            ::close(fd);
-        }
-    }
-    throw std::runtime_error("cannot connect");
-}
-
 Client log_in(const Target& target) {
-    Client client(target.tls.connect(connect_socket(target), target.host), {});
+    auto socket = connect_to(target.host, target.port, Clock::now() + std::chrono::seconds(10), -1);
+    Client client(target.tls.connect(socket.release(), target.host), {});
     if (const auto error = client.login(target.token)) {
         throw std::runtime_error("login: " + error->code);
     }
@@ -68,7 +47,8 @@ double seconds_since(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
 }
 
-int measure(const Target& target, std::size_t clients, std::size_t mebibytes, const fs::path& work) {
+int measure(const Target& target, std::size_t clients, std::size_t mebibytes,
+            const fs::path& work) {
     std::random_device device;
     const auto run = std::to_string(device()) + "-";
     const auto source = work / "source";
@@ -149,7 +129,9 @@ int measure(const Target& target, std::size_t clients, std::size_t mebibytes, co
         return 1;
     }
     std::ranges::sort(latencies);
-    const auto at = [&](std::size_t percent) { return latencies[(latencies.size() - 1) * percent / 100]; };
+    const auto at = [&](std::size_t percent) {
+        return latencies[(latencies.size() - 1) * percent / 100];
+    };
     std::printf("| %zu | %zu | %.0f | %.0f | %.2f | %.2f | %.2f |\n", clients, mebibytes, rates[0],
                 rates[1], at(50), at(99), latencies.back());
     return 0;
@@ -160,7 +142,8 @@ int measure(const Target& target, std::size_t clients, std::size_t mebibytes, co
 int main(int argc, char** argv) {
     const char* token = std::getenv("TCLI_TOKEN");
     if (argc != 7 || token == nullptr) {
-        std::fprintf(stderr, "Usage: TCLI_TOKEN=... tcli-bench CA_FILE HOST PORT CLIENTS MIB WORK_DIR\n");
+        std::fprintf(stderr,
+                     "Usage: TCLI_TOKEN=... tcli-bench CA_FILE HOST PORT CLIENTS MIB WORK_DIR\n");
         return 2;
     }
     try {

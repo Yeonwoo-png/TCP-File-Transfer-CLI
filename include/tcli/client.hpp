@@ -122,7 +122,7 @@ private:
     Failure wait(IoStatus wanted, Deadline deadline);
     [[nodiscard]] bool cancelled() const;
 
-    std::string broken(std::string_view code); // Closes the session and returns the code.
+    std::string close_with(std::string_view code); // Closes the session and returns the code.
     void close_session();
 
     std::unique_ptr<Transport> transport_;

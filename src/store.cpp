@@ -1,5 +1,9 @@
 #include <tcli/store.hpp>
 
+#include "hex.hpp"
+
+#include <tcli/file_descriptor.hpp>
+
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
@@ -25,41 +29,11 @@ namespace {
 
 constexpr std::size_t id_bytes = 16;
 constexpr std::size_t page_limit = 100;
-constexpr std::string_view hex_digits = "0123456789abcdef";
 constexpr std::string_view staging_suffix = ".staging";
 constexpr std::string_view schema_version = "1";
 
 [[noreturn]] void throw_errno(const char* action) {
     throw std::system_error(errno, std::generic_category(), action);
-}
-
-std::string to_hex(std::string_view bytes) {
-    std::string text;
-    text.reserve(bytes.size() * 2);
-    for (char byte : bytes) {
-        const auto value = static_cast<unsigned char>(byte);
-        text.push_back(hex_digits[value >> 4]);
-        text.push_back(hex_digits[value & 15]);
-    }
-    return text;
-}
-
-// Accepts only what to_hex returns.
-std::optional<std::string> from_hex(std::string_view text) {
-    if (text.size() % 2 != 0) {
-        return std::nullopt;
-    }
-    std::string bytes;
-    bytes.reserve(text.size() / 2);
-    for (std::size_t at = 0; at < text.size(); at += 2) {
-        const auto high = hex_digits.find(text[at]);
-        const auto low = hex_digits.find(text[at + 1]);
-        if (high == hex_digits.npos || low == hex_digits.npos) {
-            return std::nullopt;
-        }
-        bytes.push_back(static_cast<char>(high * 16 + low));
-    }
-    return bytes;
 }
 
 // The codec owns the filename rules.
@@ -68,11 +42,11 @@ bool valid_filename(const std::string& name) {
 }
 
 std::string random_id() {
-    std::array<char, id_bytes> bytes;
+    std::array<std::byte, id_bytes> bytes;
     if (::getentropy(bytes.data(), bytes.size()) != 0) {
         throw_errno("generate an ID");
     }
-    return to_hex({bytes.data(), bytes.size()});
+    return to_hex(bytes);
 }
 
 bool is_storage_id(std::string_view name) {
@@ -87,27 +61,6 @@ bool is_staging_name(std::string_view name) {
     return name.ends_with(staging_suffix) &&
            is_storage_id(name.substr(0, name.size() - staging_suffix.size()));
 }
-
-class FileDescriptor {
-public:
-    FileDescriptor() = default;
-    explicit FileDescriptor(int fd) : fd_(fd) {}
-    FileDescriptor(FileDescriptor&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
-    FileDescriptor& operator=(FileDescriptor&& other) noexcept {
-        std::swap(fd_, other.fd_);
-        return *this;
-    }
-    ~FileDescriptor() { close(); }
-
-    int get() const { return fd_; }
-    explicit operator bool() const { return fd_ >= 0; }
-
-    // Linux releases the descriptor even when close reports an error, so never retry it.
-    bool close() { return fd_ < 0 || ::close(std::exchange(fd_, -1)) == 0; }
-
-private:
-    int fd_ = -1;
-};
 
 FileDescriptor open_directory(const std::filesystem::path& path) {
     FileDescriptor directory(::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
@@ -126,7 +79,8 @@ void sync_or_throw(const FileDescriptor& file) {
 std::vector<std::string> object_names(const FileDescriptor& directory) {
     // fdopendir takes over its descriptor and moves its offset, so give it a new one.
     const int fd = ::openat(directory.get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    const std::unique_ptr<DIR, int (*)(DIR*)> stream(fd < 0 ? nullptr : ::fdopendir(fd), ::closedir);
+    const std::unique_ptr<DIR, int (*)(DIR*)> stream(fd < 0 ? nullptr : ::fdopendir(fd),
+                                                     ::closedir);
     if (!stream) {
         if (fd >= 0) {
             ::close(fd);
@@ -203,7 +157,9 @@ public:
             throw DatabaseError(handle_ ? sqlite3_errmsg(handle_) : sqlite3_errstr(result));
         }
     }
-    void execute(const char* sql) { require(sqlite3_exec(handle_, sql, nullptr, nullptr, nullptr)); }
+    void execute(const char* sql) {
+        require(sqlite3_exec(handle_, sql, nullptr, nullptr, nullptr));
+    }
     void roll_back() { sqlite3_exec(handle_, "ROLLBACK", nullptr, nullptr, nullptr); }
     std::string text_of(const char* sql);
 
@@ -212,7 +168,8 @@ public:
     // durable commit overwrites them, and the checkpoint makes what is visible durable.
     void settle() {
         execute("UPDATE settlements SET count = count + 1");
-        require(sqlite3_wal_checkpoint_v2(handle_, nullptr, SQLITE_CHECKPOINT_FULL, nullptr, nullptr));
+        require(
+            sqlite3_wal_checkpoint_v2(handle_, nullptr, SQLITE_CHECKPOINT_FULL, nullptr, nullptr));
     }
 
 private:
@@ -274,7 +231,7 @@ std::string Database::text_of(const char* sql) {
 
 // No value if the file does not exist.
 std::optional<off_t> file_size(const FileDescriptor& directory, const char* name) {
-    struct stat file {};
+    struct stat file{};
     if (::fstatat(directory.get(), name, &file, AT_SYMLINK_NOFOLLOW) == 0) {
         return file.st_size;
     }
@@ -497,7 +454,7 @@ std::optional<StoreError> Store::Core::promise_space(const Key& key, std::uint64
     for (const auto& [other, reservation] : reservations) {
         promised += reservation.unwritten;
     }
-    struct statvfs disk {};
+    struct statvfs disk{};
     if (::fstatvfs(objects.get(), &disk) != 0) {
         return StoreError::failed;
     }
@@ -566,8 +523,9 @@ std::optional<StoreError> Store::Core::commit(const Key& key, const Record& reco
         writer->execute("BEGIN IMMEDIATE");
         const std::string_view digest(reinterpret_cast<const char*>(record.digest.data()),
                                       record.digest.size());
-        Statement insert(*writer, "INSERT INTO objects(namespace, filename, revision_id, storage_id,"
-                                  " file_size, digest) VALUES(?1, ?2, ?3, ?4, ?5, ?6)");
+        Statement insert(*writer,
+                         "INSERT INTO objects(namespace, filename, revision_id, storage_id,"
+                         " file_size, digest) VALUES(?1, ?2, ?3, ?4, ?5, ?6)");
         insert.blob(1, key.first).blob(2, key.second).text(3, record.info.revision_id);
         insert.text(4, record.storage_id);
         insert.integer(5, static_cast<std::int64_t>(record.info.file_size)).blob(6, digest);
@@ -597,6 +555,7 @@ struct StagedUpload::State {
     State(const State&) = delete;
     State& operator=(const State&) = delete;
 
+    std::optional<StoreError> write(std::span<const std::byte> bytes);
     std::optional<StoreError> publish(const Digest& declared);
     std::optional<StoreError> publish_verified(const Digest& digest);
 
@@ -626,6 +585,28 @@ struct StagedUpload::State {
     File present = File::none;
     bool reserved = false;
 };
+
+std::optional<StoreError> StagedUpload::State::write(std::span<const std::byte> bytes) {
+    if (!reserved || bytes.size() > file_size - written) {
+        write_error = write_error.value_or(StoreError::failed);
+        return write_error;
+    }
+    // Hash even after a failed write, so that publish can still report a digest mismatch.
+    hash.update(bytes);
+    written += bytes.size();
+    while (!write_error && !bytes.empty()) {
+        const auto count = ::write(file.get(), bytes.data(), bytes.size());
+        if (count >= 0) {
+            core->wrote(key, static_cast<std::uint64_t>(count));
+            bytes = bytes.subspan(static_cast<std::size_t>(count));
+        } else if (errno == ENOSPC || errno == EDQUOT) {
+            write_error = StoreError::no_space;
+        } else if (errno != EINTR) {
+            write_error = StoreError::failed;
+        }
+    }
+    return write_error;
+}
 
 std::optional<StoreError> StagedUpload::State::publish(const Digest& declared) {
     if (!reserved) {
@@ -664,7 +645,8 @@ std::optional<StoreError> StagedUpload::State::publish_verified(const Digest& di
     }
     core->after(PublishStep::directory_synced);
 
-    if (const auto error = core->commit(key, {{key.second, file_size, revision_id}, storage_id, digest})) {
+    if (const auto error =
+            core->commit(key, {{key.second, file_size, revision_id}, storage_id, digest})) {
         if (error == StoreError::uncertain) {
             // Keep the object and the name. A committed record may need them.
             core->keep_uncertain(key);
@@ -684,29 +666,12 @@ StagedUpload::StagedUpload(StagedUpload&&) noexcept = default;
 StagedUpload& StagedUpload::operator=(StagedUpload&&) noexcept = default;
 StagedUpload::~StagedUpload() = default;
 
-const std::string& StagedUpload::revision_id() const { return state_->revision_id; }
+const std::string& StagedUpload::revision_id() const {
+    return state_->revision_id;
+}
 
 std::optional<StoreError> StagedUpload::write(std::span<const std::byte> bytes) {
-    auto& upload = *state_;
-    if (!upload.reserved || bytes.size() > upload.file_size - upload.written) {
-        upload.write_error = upload.write_error.value_or(StoreError::failed);
-        return upload.write_error;
-    }
-    // Hash even after a failed write, so that publish can still report a digest mismatch.
-    upload.hash.update(bytes);
-    upload.written += bytes.size();
-    while (!upload.write_error && !bytes.empty()) {
-        const auto count = ::write(upload.file.get(), bytes.data(), bytes.size());
-        if (count >= 0) {
-            upload.core->wrote(upload.key, static_cast<std::uint64_t>(count));
-            bytes = bytes.subspan(static_cast<std::size_t>(count));
-        } else if (errno == ENOSPC || errno == EDQUOT) {
-            upload.write_error = StoreError::no_space;
-        } else if (errno != EINTR) {
-            upload.write_error = StoreError::failed;
-        }
-    }
-    return upload.write_error;
+    return state_->write(bytes);
 }
 
 std::optional<StoreError> StagedUpload::publish(const Digest& declared) {
@@ -724,8 +689,12 @@ StoredObject::StoredObject(StoredObject&&) noexcept = default;
 StoredObject& StoredObject::operator=(StoredObject&&) noexcept = default;
 StoredObject::~StoredObject() = default;
 
-const FileInfo& StoredObject::info() const { return state_->record.info; }
-const Digest& StoredObject::digest() const { return state_->record.digest; }
+const FileInfo& StoredObject::info() const {
+    return state_->record.info;
+}
+const Digest& StoredObject::digest() const {
+    return state_->record.digest;
+}
 
 std::optional<std::size_t> StoredObject::read(std::span<std::byte> buffer) {
     const auto wanted = std::min<std::uint64_t>(buffer.size(), state_->remaining);
@@ -756,7 +725,8 @@ std::variant<StagedUpload, StoreError> Store::begin_upload(std::string_view name
     try {
         auto upload = std::make_unique<StagedUpload::State>(
             core_, Core::Key{std::string(name_space), request.filename});
-        if (const auto error = core_->reserve(upload->key, upload->revision_id, upload->storage_id)) {
+        if (const auto error =
+                core_->reserve(upload->key, upload->revision_id, upload->storage_id)) {
             return *error;
         }
         upload->reserved = true;
@@ -768,9 +738,9 @@ std::variant<StagedUpload, StoreError> Store::begin_upload(std::string_view name
         if (const auto error = core_->promise_space(upload->key, request.file_size)) {
             return *error;
         }
-        upload->file = FileDescriptor(::openat(core_->objects.get(),
-                                               staging_name(upload->storage_id).c_str(),
-                                               O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
+        upload->file =
+            FileDescriptor(::openat(core_->objects.get(), staging_name(upload->storage_id).c_str(),
+                                    O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
         if (!upload->file) {
             return errno == ENOSPC || errno == EDQUOT ? StoreError::no_space : StoreError::failed;
         }
@@ -831,7 +801,7 @@ std::variant<ListResult, RequestError, StoreError> Store::list(std::string_view 
 
     const auto drop_last = [&] {
         result.entries.pop_back();
-        result.next_cursor = to_hex(result.entries.back().filename);
+        result.next_cursor = to_hex(std::as_bytes(std::span(result.entries.back().filename)));
     };
     if (result.entries.size() > page_limit) {
         drop_last();

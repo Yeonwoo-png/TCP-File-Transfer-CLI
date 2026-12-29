@@ -40,8 +40,9 @@ void count_sync();
 
 extern "C" int fsync(int fd) {
     count_sync();
-    struct stat file {};
-    if (unsyncable_type != 0 && ::fstat(fd, &file) == 0 && (file.st_mode & S_IFMT) == unsyncable_type) {
+    struct stat file{};
+    if (unsyncable_type != 0 && ::fstat(fd, &file) == 0 &&
+        (file.st_mode & S_IFMT) == unsyncable_type) {
         errno = EIO;
         return -1;
     }
@@ -92,9 +93,11 @@ std::atomic<Gate> wal_gate = Gate::open;
 
 sqlite3_vfs* real_vfs = nullptr;
 enum FileKind { main_file, wal_file, journal_file };
-template <FileKind kind> sqlite3_io_methods real_methods;
+template <FileKind kind>
+sqlite3_io_methods real_methods;
 
-template <FileKind kind> int faulty_sync(sqlite3_file* file, int flags) {
+template <FileKind kind>
+int faulty_sync(sqlite3_file* file, int flags) {
     count_sync();
     if (kind == main_file && database_sync_fails) {
         return SQLITE_IOERR_FSYNC;
@@ -145,7 +148,8 @@ int faulty_shm_lock(sqlite3_file* file, int offset, int count, int flags) {
     return real.xShmLock(file, offset, count, flags);
 }
 
-template <FileKind kind> void make_faulty(sqlite3_file* file) {
+template <FileKind kind>
+void make_faulty(sqlite3_file* file) {
     static const sqlite3_io_methods faulty = [&] {
         real_methods<kind> = *file->pMethods;
         auto methods = real_methods<kind>;
@@ -204,7 +208,9 @@ private:
     fs::path path_;
 };
 
-std::span<const std::byte> bytes_of(std::string_view text) { return std::as_bytes(std::span(text)); }
+std::span<const std::byte> bytes_of(std::string_view text) {
+    return std::as_bytes(std::span(text));
+}
 
 Digest digest_of(std::string_view text) {
     Sha256 hash;
@@ -300,7 +306,8 @@ void test_sha256_known_answers() {
         return text;
     };
     CHECK(hex(digest_of("")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-    CHECK(hex(digest_of("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    CHECK(hex(digest_of("abc")) ==
+          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     Sha256 split;
     split.update(bytes_of("a"));
     split.update({});
@@ -361,8 +368,8 @@ void test_names_are_exact_bytes() {
     TempRoot temp;
     Store store(temp.store());
     // Case, composed and decomposed accents, SQL and path lookalikes are all distinct names.
-    const std::vector<std::string> names = {"A",       "a",  "\xc3\xa9",    "e\xcc\x81", "a'; DROP TABLE objects; --",
-                                            "a%", "..a", "store.db"};
+    const std::vector<std::string> names = {
+        "A", "a", "\xc3\xa9", "e\xcc\x81", "a'; DROP TABLE objects; --", "a%", "..a", "store.db"};
     for (const auto& name : names) {
         put(store, name, "content of " + name);
     }
@@ -475,7 +482,7 @@ void test_wrong_length_is_not_published() {
 void test_space_is_promised_to_active_uploads() {
     TempRoot temp;
     Store store(temp.store());
-    struct statvfs disk {};
+    struct statvfs disk{};
     CHECK(::statvfs(temp.store().c_str(), &disk) == 0);
     const std::uint64_t most = disk.f_bavail * disk.f_frsize / 5 * 3;
     CHECK(begin_error(store, "huge", INT64_MAX) == StoreError::no_space);
@@ -528,7 +535,8 @@ void test_damage_is_detectable() {
 }
 
 // Runs body in a child that must die by SIGKILL. Returns the revision ID the child reported.
-template <typename Body> std::string run_until_killed(Body body) {
+template <typename Body>
+std::string run_until_killed(Body body) {
     int pipe_ends[2];
     CHECK(::pipe(pipe_ends) == 0);
     const auto child = ::fork();
@@ -562,10 +570,10 @@ void test_killed_publisher_recovers() {
         TempRoot temp;
         const auto revision = run_until_killed([&](auto report) {
             Store store(temp.store(), {[&](PublishStep step) {
-                if (step == fatal_step) {
-                    ::raise(SIGKILL);
-                }
-            }});
+                            if (step == fatal_step) {
+                                ::raise(SIGKILL);
+                            }
+                        }});
             // The second upload does not stop at the fatal step, because it never publishes.
             const auto bystander = begin(store, "bystander", 0);
             auto upload = begin(store, "a", 7);
@@ -898,9 +906,7 @@ void test_interrupted_creation_can_be_repeated() {
         CHECK(child >= 0);
         if (child == 0) {
             kill_at_sync = sync;
-            {
-                Store store(temp.store());
-            }
+            { Store store(temp.store()); }
             ::_exit(EXIT_SUCCESS);
         }
         int status = 0;
@@ -976,10 +982,11 @@ void test_damaged_index_stops_recovery() {
     };
     CHECK(sqlite3_open(database.c_str(), &handle) == SQLITE_OK);
     CHECK(sqlite3_exec(handle, "PRAGMA page_size", store_int, &page_size, nullptr) == SQLITE_OK);
-    CHECK(sqlite3_exec(handle,
-                       "SELECT max(rootpage) FROM sqlite_schema WHERE type = 'index' AND rootpage != "
-                       "(SELECT rootpage FROM sqlite_schema WHERE name = 'objects')",
-                       store_int, &page_number, nullptr) == SQLITE_OK);
+    CHECK(
+        sqlite3_exec(handle,
+                     "SELECT max(rootpage) FROM sqlite_schema WHERE type = 'index' AND rootpage != "
+                     "(SELECT rootpage FROM sqlite_schema WHERE name = 'objects')",
+                     store_int, &page_number, nullptr) == SQLITE_OK);
     CHECK(sqlite3_close(handle) == SQLITE_OK);
     CHECK(page_size > 0 && page_number > 1);
     {

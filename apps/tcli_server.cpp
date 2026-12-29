@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include <tcli/auth_store.hpp>
+#include <tcli/file_descriptor.hpp>
 #include <tcli/server.hpp>
 #include <tcli/store.hpp>
 #include <tcli/tls_transport.hpp>
@@ -36,7 +37,8 @@ constexpr std::string_view usage =
     "Usage:\n"
     "  tcli-server serve --data DIR --cert FILE --key FILE [options]\n"
     "  tcli-server user add NAME --data DIR       create a user and print the token once\n"
-    "  tcli-server user replace-token NAME --data DIR   print a new token, the old one stops working\n"
+    "  tcli-server user replace-token NAME --data DIR   print a new token, the old one stops "
+    "working\n"
     "  tcli-server user revoke NAME --data DIR    deny a user for good, also while serving\n"
     "  tcli-server user list --data DIR\n"
     "\n"
@@ -125,13 +127,10 @@ void create_data_directory(const fs::path& data) {
     }
     // The new entry has to survive power loss as well. Repeat this for an existing directory,
     // because an earlier run may have ended before it.
-    const int parent = ::open((data / "..").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    const int error = parent < 0 || ::fsync(parent) != 0 ? errno : 0;
-    if (parent >= 0) {
-        ::close(parent);
-    }
+    const FileDescriptor parent(::open((data / "..").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    const int error = !parent || ::fsync(parent.get()) != 0 ? errno : 0;
     // An existing directory may have a parent that we cannot open or that cannot be synchronized.
-    if (error == 0 || (!created && (parent < 0 || error == EINVAL))) {
+    if (error == 0 || (!created && (!parent || error == EINVAL))) {
         return;
     }
     if (created) {
@@ -141,7 +140,7 @@ void create_data_directory(const fs::path& data) {
                             "cannot synchronize the parent of " + data.string());
 }
 
-int listen_on(const std::string& address, const std::string& port) {
+FileDescriptor listen_on(const std::string& address, const std::string& port) {
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -159,31 +158,32 @@ int listen_on(const std::string& address, const std::string& port) {
             if (place->ai_family != family) {
                 continue;
             }
-            const int fd = ::socket(family, place->ai_socktype | SOCK_CLOEXEC, place->ai_protocol);
-            if (fd < 0) {
+            FileDescriptor listener(
+                ::socket(family, place->ai_socktype | SOCK_CLOEXEC, place->ai_protocol));
+            if (!listener) {
                 error = errno;
                 continue;
             }
             const int on = 1;
             const int off = 0;
-            ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+            ::setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
             if (family == AF_INET6) {
-                ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off);
+                ::setsockopt(listener.get(), IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off);
             }
-            if (::bind(fd, place->ai_addr, place->ai_addrlen) == 0 && ::listen(fd, SOMAXCONN) == 0) {
-                return fd;
+            if (::bind(listener.get(), place->ai_addr, place->ai_addrlen) == 0 &&
+                ::listen(listener.get(), SOMAXCONN) == 0) {
+                return listener;
             }
             error = errno;
-            ::close(fd);
         }
     }
     throw std::system_error(error, std::generic_category(), "cannot listen");
 }
 
-int port_of(int listener) {
+int port_of(const FileDescriptor& listener) {
     sockaddr_storage address{};
     socklen_t size = sizeof address;
-    if (::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size) != 0) {
+    if (::getsockname(listener.get(), reinterpret_cast<sockaddr*>(&address), &size) != 0) {
         throw std::system_error(errno, std::generic_category(), "getsockname");
     }
     return ntohs(address.ss_family == AF_INET6
@@ -239,12 +239,14 @@ int serve(Arguments& arguments) {
     create_data_directory(data);
     AuthStore users(data / "auth.db");
     Store store(data / "store");
-    const int listener = listen_on(address, port);
+    auto listener = listen_on(address, port);
     const int bound = port_of(listener);
-    Server server(listener, [&tls](int socket) { return tls.accept(socket); }, users, store, limits);
+    Server server(
+        listener.release(), [&tls](int socket) { return tls.accept(socket); }, users, store,
+        limits);
 
     running = &server;
-    struct sigaction action {};
+    struct sigaction action{};
     action.sa_handler = on_stop;
     sigaction(SIGINT, &action, nullptr);
     sigaction(SIGTERM, &action, nullptr);
@@ -273,12 +275,61 @@ const char* explain(AuthError error) {
     return "the user database failed. Run user list to see whether the change was made";
 }
 
+void print_token(const std::string& token, const std::string& name) {
+    if (!(std::cout << token << std::endl)) {
+        throw std::runtime_error("cannot write the token to standard output. It is lost. Get "
+                                 "another with user replace-token " +
+                                 name);
+    }
+    std::cerr << "Keep this token. It cannot be shown again.\n";
+}
+
+void add_user(AuthStore& users, const std::string& name) {
+    const auto token = users.add_user(name);
+    if (const auto* error = std::get_if<AuthError>(&token)) {
+        throw std::runtime_error(explain(*error));
+    }
+    print_token(std::get<std::string>(token), name);
+}
+
+void replace_token(AuthStore& users, const std::string& name) {
+    const auto token = users.replace_token(name);
+    if (const auto* error = std::get_if<AuthError>(&token)) {
+        throw std::runtime_error(*error == AuthError::failed
+                                     ? "the user database failed. The old token may not work any "
+                                       "more. Run user replace-token again"
+                                     : explain(*error));
+    }
+    print_token(std::get<std::string>(token), name);
+}
+
+void revoke_user(AuthStore& users, const std::string& name) {
+    if (const auto error = users.revoke_user(name)) {
+        throw std::runtime_error(explain(*error));
+    }
+    std::cout << "Revoked " << name << '\n';
+}
+
+void list_users(AuthStore& users) {
+    const auto listed = users.list_users();
+    if (const auto* error = std::get_if<AuthError>(&listed)) {
+        throw std::runtime_error(explain(*error));
+    }
+    for (const auto& user : std::get<std::vector<User>>(listed)) {
+        std::cout << user.name << (user.revoked ? "\trevoked" : "\tactive") << '\n';
+    }
+}
+
 int manage_users(Arguments& arguments) {
+    using Command = void (*)(AuthStore&, const std::string& name);
+    static const std::map<std::string, Command, std::less<>> commands = {
+        {"add", add_user}, {"replace-token", replace_token}, {"revoke", revoke_user}};
+
     const auto& words = arguments.words;
-    const auto action = words.size() > 1 ? words[1] : "";
-    const std::size_t expected = action == "list" ? 2 : 3;
-    if ((action != "add" && action != "replace-token" && action != "revoke" && action != "list") ||
-        words.size() != expected) {
+    const std::string action = words.size() > 1 ? words[1] : "";
+    const auto command = commands.find(action);
+    const bool listing = action == "list" && words.size() == 2;
+    if (!listing && (command == commands.end() || words.size() != 3)) {
         throw UsageError("user takes add NAME, replace-token NAME, revoke NAME or list");
     }
     const fs::path data = arguments.require("--data");
@@ -288,35 +339,12 @@ int manage_users(Arguments& arguments) {
     } else if (!fs::exists(data / "auth.db")) {
         throw std::runtime_error("there is no user database in " + data.string());
     }
-    AuthStore users(data / "auth.db");
 
-    if (action == "add" || action == "replace-token") {
-        const auto created = action == "add" ? users.add_user(words[2]) : users.replace_token(words[2]);
-        if (const auto* error = std::get_if<AuthError>(&created)) {
-            if (*error == AuthError::failed && action == "replace-token") {
-                throw std::runtime_error("the user database failed. The old token may not work any "
-                                         "more. Run user replace-token again");
-            }
-            throw std::runtime_error(explain(*error));
-        }
-        if (!(std::cout << std::get<std::string>(created) << std::endl)) {
-            throw std::runtime_error("cannot write the token to standard output. It is lost. Get "
-                                     "another with user replace-token " + words[2]);
-        }
-        std::cerr << "Keep this token. It cannot be shown again.\n";
-    } else if (action == "revoke") {
-        if (const auto error = users.revoke_user(words[2])) {
-            throw std::runtime_error(explain(*error));
-        }
-        std::cout << "Revoked " << words[2] << '\n';
+    AuthStore users(data / "auth.db");
+    if (listing) {
+        list_users(users);
     } else {
-        const auto listed = users.list_users();
-        if (const auto* error = std::get_if<AuthError>(&listed)) {
-            throw std::runtime_error(explain(*error));
-        }
-        for (const auto& user : std::get<std::vector<User>>(listed)) {
-            std::cout << user.name << (user.revoked ? "\trevoked" : "\tactive") << '\n';
-        }
+        command->second(users, words[2]);
     }
     if (!std::cout.flush()) {
         throw std::runtime_error("cannot write to standard output");
@@ -327,7 +355,8 @@ int manage_users(Arguments& arguments) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (std::any_of(argv + 1, argv + argc, [](std::string_view word) { return word == "--help"; })) {
+    if (std::any_of(argv + 1, argv + argc,
+                    [](std::string_view word) { return word == "--help"; })) {
         std::cout << usage;
         return 0;
     }

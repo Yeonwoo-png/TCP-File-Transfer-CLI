@@ -17,7 +17,15 @@ namespace tcli {
 
 // uncertain: the commit may or may not have happened. The name stays reserved until a
 // later begin_upload for it, or a reopened store, settles the outcome.
-enum class StoreError { already_exists, name_busy, not_found, no_space, digest_mismatch, failed, uncertain };
+enum class StoreError {
+    already_exists,
+    name_busy,
+    not_found,
+    no_space,
+    digest_mismatch,
+    failed,
+    uncertain
+};
 
 // In publication order.
 enum class PublishStep { file_synced, renamed, directory_synced, committed };
@@ -89,8 +97,8 @@ public:
     [[nodiscard]] std::variant<StoredObject, StoreError> open(std::string_view name_space,
                                                               std::string_view filename);
     // One page in filename byte order that encodes within both LIST limits.
-    [[nodiscard]] std::variant<ListResult, RequestError, StoreError> list(std::string_view name_space,
-                                                                          const List& request);
+    [[nodiscard]] std::variant<ListResult, RequestError, StoreError>
+    list(std::string_view name_space, const List& request);
 
 private:
     friend class StagedUpload;

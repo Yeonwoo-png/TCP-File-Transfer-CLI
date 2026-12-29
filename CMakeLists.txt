@@ -14,6 +14,9 @@ if(NOT nlohmann_json_FOUND)
     FetchContent_MakeAvailable(nlohmann_json)
 endif()
 
+# For this project's own code. Configure with -DCMAKE_COMPILE_WARNING_AS_ERROR=ON to enforce them.
+add_compile_options(-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
+
 find_package(OpenSSL 3.0 REQUIRED)
 find_package(SQLite3 3.37 REQUIRED)
 # CMake 4.3 renamed the target.
@@ -53,12 +56,12 @@ set(tcli_server_sources src/workers.cpp src/server.cpp src/server_session.cpp sr
 add_library(tcli_server ${tcli_server_sources})
 target_link_libraries(tcli_server PUBLIC tcli_store Threads::Threads)
 
-add_executable(tcli apps/tcli.cpp)
-target_link_libraries(tcli PRIVATE tcli_client tcli_tls)
+add_executable(tcli apps/tcli.cpp apps/connect.cpp)
+target_link_libraries(tcli PRIVATE tcli_client tcli_tls Threads::Threads)
 add_executable(tcli-server apps/tcli_server.cpp)
 target_link_libraries(tcli-server PRIVATE tcli_server tcli_auth tcli_tls)
 
-add_executable(tcli-bench EXCLUDE_FROM_ALL tools/tcli_bench.cpp)
+add_executable(tcli-bench EXCLUDE_FROM_ALL tools/tcli_bench.cpp apps/connect.cpp)
 target_link_libraries(tcli-bench PRIVATE tcli_client tcli_tls Threads::Threads)
 
 if(BUILD_TESTING)

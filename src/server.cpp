@@ -63,8 +63,8 @@ Server::Loop::Loop(int listening_socket, TransportFactory factory, Identities& u
       workers(limits.workers, limits.queued_jobs, limits.completions), next_id(first_id),
       scratch(scratch_size), next_sweep(Clock::now() + limits.revocation_sweep) {
     const auto zero = std::chrono::milliseconds(0);
-    if (!transports || limits.buffer_size == 0 || limits.transfers == 0 || limits.connections == 0 ||
-        limits.login_timeout <= zero || limits.idle_timeout <= zero ||
+    if (!transports || limits.buffer_size == 0 || limits.transfers == 0 ||
+        limits.connections == 0 || limits.login_timeout <= zero || limits.idle_timeout <= zero ||
         limits.transfer_timeout <= zero || limits.revocation_sweep <= zero) {
         throw std::invalid_argument("server limits must be positive");
     }
@@ -78,7 +78,8 @@ void Server::Loop::run() {
     std::array<epoll_event, 64> events;
     update_accepting();
     while (!stopping || !connections.empty() || !operations.empty()) {
-        const int count = ::epoll_wait(epoll.get(), events.data(), static_cast<int>(events.size()), timeout());
+        const int count =
+            ::epoll_wait(epoll.get(), events.data(), static_cast<int>(events.size()), timeout());
         if (count < 0 && errno != EINTR) {
             throw std::system_error(errno, std::generic_category(), "epoll_wait");
         }
@@ -133,7 +134,8 @@ int Server::Loop::timeout() const {
 
 // A listener that nobody accepts from stays readable, so stop watching it meanwhile.
 void Server::Loop::update_accepting() {
-    const bool wanted = !stopping && connections.size() < limits.connections && Clock::now() >= accept_after;
+    const bool wanted =
+        !stopping && connections.size() < limits.connections && Clock::now() >= accept_after;
     if (wanted && !listening) {
         add(epoll.get(), listener.get(), listener_key);
     } else if (!wanted && listening) {
@@ -143,8 +145,10 @@ void Server::Loop::update_accepting() {
 }
 
 void Server::Loop::accept_connections() {
-    for (int turn = 0; turn < accept_turn && !stopping && connections.size() < limits.connections; ++turn) {
-        const int socket = ::accept4(listener.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    for (int turn = 0; turn < accept_turn && !stopping && connections.size() < limits.connections;
+         ++turn) {
+        const int socket =
+            ::accept4(listener.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (socket < 0) {
             if (errno == EINTR || errno == ECONNABORTED) {
                 continue;

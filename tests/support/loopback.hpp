@@ -85,13 +85,14 @@ public:
     [[nodiscard]] int connect() const; // A connected blocking socket.
     void connect_with(int socket) const;
     [[nodiscard]] Client client(ClientOptions options = {}, IoCaps caps = {}) const;
-    [[nodiscard]] Client login(std::string_view user, ClientOptions options = {}, IoCaps caps = {}) const;
+    [[nodiscard]] Client login(std::string_view user, ClientOptions options = {},
+                               IoCaps caps = {}) const;
 
     // Waits until the statistics satisfy the condition, and fails the test after 10 s.
     void await(const std::function<bool(const ServerStats&)>& condition) const;
     void await_idle() const; // No transfer holds a slot.
 
-    void join(); // Waits for run() to return after a stop.
+    void join();                                       // Waits for run() to return after a stop.
     [[nodiscard]] std::chrono::nanoseconds cpu_time(); // Used by the loop thread.
 
     Server& server() { return *server_; }

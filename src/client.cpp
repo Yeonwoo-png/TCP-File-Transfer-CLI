@@ -1,5 +1,7 @@
 #include <tcli/client.hpp>
 
+#include "hex.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -15,6 +17,7 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
+#include <tcli/file_descriptor.hpp>
 #include <tcli/sha256.hpp>
 
 namespace tcli {
@@ -25,29 +28,6 @@ using Clock = std::chrono::steady_clock;
 ClientError local(std::string code) {
     return {false, std::move(code)};
 }
-
-class Descriptor {
-public:
-    explicit Descriptor(int fd = -1) : fd_(fd) {}
-    Descriptor(const Descriptor&) = delete;
-    Descriptor& operator=(const Descriptor&) = delete;
-    ~Descriptor() { reset(); }
-
-    void reset(int fd = -1) {
-        if (fd_ >= 0) {
-            ::close(fd_);
-        }
-        fd_ = fd;
-    }
-    // False if closing reported a delayed write error.
-    [[nodiscard]] bool close() { return ::close(std::exchange(fd_, -1)) == 0; }
-
-    [[nodiscard]] int get() const { return fd_; }
-    [[nodiscard]] explicit operator bool() const { return fd_ >= 0; }
-
-private:
-    int fd_;
-};
 
 } // namespace
 
@@ -75,15 +55,15 @@ public:
     // Whether the file ends here and still looks as it did when it was opened.
     [[nodiscard]] bool finished_unchanged() {
         std::byte extra;
-        struct stat now {};
+        struct stat now{};
         return read({&extra, 1}) == 0U && fstat(file_.get(), &now) == 0 &&
                now.st_size == opened_.st_size && now.st_mtim.tv_sec == opened_.st_mtim.tv_sec &&
                now.st_mtim.tv_nsec == opened_.st_mtim.tv_nsec;
     }
 
 private:
-    Descriptor file_;
-    struct stat opened_ {};
+    FileDescriptor file_;
+    struct stat opened_{};
     bool usable_ = false;
 };
 
@@ -107,7 +87,7 @@ public:
             return "destination_unwritable";
         }
         const auto parent = destination.has_parent_path() ? destination.parent_path() : ".";
-        directory_.reset(::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        directory_ = FileDescriptor(::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         if (!directory_) {
             return "destination_unwritable";
         }
@@ -123,13 +103,13 @@ public:
             size / space.f_frsize > space.f_bavail) {
             return "no_space";
         }
-        std::array<unsigned char, 16> random;
+        std::array<std::byte, 16> random;
         if (getrandom(random.data(), random.size(), 0) != static_cast<ssize_t>(random.size())) {
             return "destination_unwritable";
         }
-        auto temporary = temporary_name(random);
-        file_.reset(openat(directory_.get(), temporary.c_str(),
-                           O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666));
+        auto temporary = ".tcli-" + to_hex(random) + ".part";
+        file_ = FileDescriptor(openat(directory_.get(), temporary.c_str(),
+                                      O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666));
         if (!file_) {
             return errno == ENOSPC ? "no_space" : "destination_unwritable";
         }
@@ -172,18 +152,8 @@ private:
         return errno == ENOSPC || errno == EDQUOT ? "no_space" : "destination_unwritable";
     }
 
-    static std::string temporary_name(std::span<const unsigned char> random) {
-        constexpr std::string_view digits = "0123456789abcdef";
-        std::string name = ".tcli-";
-        for (const auto byte : random) {
-            name += digits[byte >> 4];
-            name += digits[byte & 0xf];
-        }
-        return name + ".part";
-    }
-
-    Descriptor directory_;
-    Descriptor file_;
+    FileDescriptor directory_;
+    FileDescriptor file_;
     std::string name_;
     std::string temporary_; // Empty when there is nothing to remove.
 };
@@ -212,8 +182,8 @@ UploadOutcome Client::upload(const std::filesystem::path& path, std::string_view
     }
     auto reply = request(Phase::idle, Upload{std::string(filename), source.size()});
     if (auto* error = std::get_if<ClientError>(&reply)) {
-        const auto kind = error->from_server ? UploadOutcome::rejected
-                                             : UploadOutcome::failed_before_submission;
+        const auto kind =
+            error->from_server ? UploadOutcome::rejected : UploadOutcome::failed_before_submission;
         return {kind, "", std::move(error->code)};
     }
     // The conversation accepts READY here only with a revision ID.
@@ -232,7 +202,7 @@ UploadOutcome Client::upload(const std::filesystem::path& path, std::string_view
         return {UploadOutcome::rejected, revision, std::move(error->code)};
     }
     if (std::get<Success>(answer).revision_id != revision) {
-        return {UploadOutcome::unknown, revision, broken("revision_mismatch")};
+        return {UploadOutcome::unknown, revision, close_with("revision_mismatch")};
     }
     return {UploadOutcome::published, revision, ""};
 }
@@ -246,7 +216,7 @@ DownloadOutcome Client::download(std::string_view filename,
     }
     const auto info = std::get<FileInfo>(std::get<Message>(std::move(reply)));
     if (info.filename != filename) {
-        return {DownloadOutcome::failed, std::nullopt, broken("protocol_error")};
+        return {DownloadOutcome::failed, std::nullopt, close_with("protocol_error")};
     }
 
     StagedFile staged;
@@ -289,11 +259,11 @@ std::variant<std::vector<FileInfo>, ClientError> Client::list_all() {
         auto& page = std::get<ListResult>(reply);
         // The decoder checks the order within a page. Names must also advance between
         // pages, or a broken server could keep this loop running forever.
-        const bool stuck = page.entries.empty()
-                               ? page.next_cursor.has_value()
-                               : !all.empty() && page.entries.front().filename <= all.back().filename;
+        const bool stuck = page.entries.empty() ? page.next_cursor.has_value()
+                                                : !all.empty() && page.entries.front().filename <=
+                                                                      all.back().filename;
         if (stuck) {
-            return local(broken("protocol_error"));
+            return local(close_with("protocol_error"));
         }
         std::ranges::move(page.entries, std::back_inserter(all));
         cursor = std::move(page.next_cursor);
@@ -340,7 +310,7 @@ Client::Failure Client::begin(Phase required) {
         if (status == IoStatus::ok) {
             handshaken_ = true;
         } else if (status == IoStatus::closed || status == IoStatus::failed) {
-            return broken("handshake_failed");
+            return close_with("handshake_failed");
         } else if (auto failure = wait(status, deadline)) {
             return failure;
         }
@@ -357,7 +327,7 @@ Client::Failure Client::send(const Message& message) {
         return std::string(wire_code(error ? *error : RequestError::invalid_request));
     }
     if (!conversation_.send(message)) {
-        return broken("protocol_error");
+        return close_with("protocol_error");
     }
     auto bytes = std::as_bytes(std::span(*frame));
     while (!bytes.empty()) {
@@ -377,14 +347,15 @@ std::variant<Message, std::string> Client::receive() {
                 return *failure;
             }
         }
-        auto result = decoder_.feed({reinterpret_cast<const char*>(unread_.data()), unread_.size()});
+        auto result =
+            decoder_.feed({reinterpret_cast<const char*>(unread_.data()), unread_.size()});
         unread_ = unread_.subspan(result.consumed);
         if (std::holds_alternative<NeedMore>(result.outcome)) {
             continue;
         }
         auto* message = std::get_if<Message>(&result.outcome);
         if (!message || !conversation_.receive(*message)) {
-            return broken("protocol_error");
+            return close_with("protocol_error");
         }
         return std::move(*message);
     }
@@ -399,21 +370,21 @@ Client::Failure Client::expect_silence() {
             return std::nullopt;
         }
         if (result.status != IoStatus::ok) {
-            return broken("connection_lost");
+            return close_with("connection_lost");
         }
     }
-    return broken("protocol_error");
+    return close_with("protocol_error");
 }
 
 Client::Failure Client::send_body(SourceFile& source) {
     Sha256 hash;
     std::vector<std::byte> buffer(input_.size());
     // Write one stretch of the body, counting only what the socket accepted.
-    const auto send = [&](std::span<const std::byte> bytes) -> Failure {
+    const auto send_counted = [&](std::span<const std::byte> bytes) -> Failure {
         while (!bytes.empty()) {
             // A socket that never blocks would never reach the check in wait.
             if (cancelled()) {
-                return broken("cancelled");
+                return close_with("cancelled");
             }
             const auto written = write_some(bytes);
             if (const auto* failure = std::get_if<std::string>(&written)) {
@@ -421,7 +392,7 @@ Client::Failure Client::send_body(SourceFile& source) {
             }
             const auto count = std::get<std::size_t>(written);
             if (!conversation_.advance_body(count)) {
-                return broken("protocol_error");
+                return close_with("protocol_error");
             }
             bytes = bytes.subspan(count);
         }
@@ -433,24 +404,24 @@ Client::Failure Client::send_body(SourceFile& source) {
         const auto chunk = std::span(buffer).first(static_cast<std::size_t>(wanted));
         const auto count = source.read(chunk);
         if (!count) {
-            return broken("source_unreadable");
+            return close_with("source_unreadable");
         }
         if (*count == 0) {
-            return broken("source_changed");
+            return close_with("source_changed");
         }
         hash.update(chunk.first(*count));
-        if (auto failure = send(chunk.first(*count))) {
+        if (auto failure = send_counted(chunk.first(*count))) {
             return failure;
         }
     }
     // Without its digest the server discards the upload, so check everything first.
     if (!source.finished_unchanged()) {
-        return broken("source_changed");
+        return close_with("source_changed");
     }
     if (auto failure = expect_silence()) {
         return failure;
     }
-    return send(hash.finish());
+    return send_counted(hash.finish());
 }
 
 Client::Failure Client::receive_body(StagedFile& staged) {
@@ -459,7 +430,7 @@ Client::Failure Client::receive_body(StagedFile& staged) {
     while (conversation_.phase() == Phase::download_body) {
         // A peer that never lets the socket run dry would never reach the check in wait.
         if (cancelled()) {
-            return broken("cancelled");
+            return close_with("cancelled");
         }
         if (unread_.empty()) {
             if (auto failure = fill_input()) {
@@ -467,23 +438,23 @@ Client::Failure Client::receive_body(StagedFile& staged) {
             }
         }
         const auto left = conversation_.body_left();
-        const auto bytes = unread_.first(
-            static_cast<std::size_t>(std::min<std::uint64_t>(unread_.size(), left)));
+        const auto bytes =
+            unread_.first(static_cast<std::size_t>(std::min<std::uint64_t>(unread_.size(), left)));
         if (conversation_.body_part() == BodyPart::payload) {
             hash.update(bytes);
             if (auto failure = staged.write(bytes)) {
-                return broken(*failure);
+                return close_with(*failure);
             }
         } else {
             std::ranges::copy(bytes, received.end() - static_cast<std::ptrdiff_t>(left));
         }
         unread_ = unread_.subspan(bytes.size());
         if (!conversation_.advance_body(bytes.size())) {
-            return broken("protocol_error");
+            return close_with("protocol_error");
         }
     }
     if (hash.finish() != received) {
-        return broken("digest_mismatch");
+        return close_with("digest_mismatch");
     }
     return std::nullopt;
 }
@@ -497,7 +468,7 @@ std::variant<std::size_t, std::string> Client::write_some(std::span<const std::b
             return result.bytes;
         }
         if (result.status == IoStatus::closed || result.status == IoStatus::failed) {
-            return broken("connection_lost");
+            return close_with("connection_lost");
         }
         if (auto failure = wait(result.status, deadline)) {
             return *failure;
@@ -515,7 +486,7 @@ Client::Failure Client::fill_input() {
             return std::nullopt;
         }
         if (result.status == IoStatus::closed || result.status == IoStatus::failed) {
-            return broken("connection_lost");
+            return close_with("connection_lost");
         }
         if (auto failure = wait(result.status, deadline)) {
             return failure;
@@ -528,17 +499,17 @@ Client::Failure Client::wait(IoStatus wanted, Deadline deadline) {
     while (true) {
         const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
         if (left.count() <= 0) {
-            return broken("timeout");
+            return close_with("timeout");
         }
         pollfd watched[] = {{transport_->fd(), events, 0}, {options_.cancel_fd, POLLIN, 0}};
         const auto limit = std::min<std::chrono::milliseconds::rep>(left.count(), 1'000'000'000);
         const int count = poll(watched, 2, static_cast<int>(limit));
         if (count < 0 && errno != EINTR) {
-            return broken("connection_lost");
+            return close_with("connection_lost");
         }
         if (count > 0) {
             if (watched[1].revents != 0) {
-                return broken("cancelled");
+                return close_with("cancelled");
             }
             return std::nullopt;
         }
@@ -550,7 +521,7 @@ bool Client::cancelled() const {
     return poll(&watched, 1, 0) > 0;
 }
 
-std::string Client::broken(std::string_view code) {
+std::string Client::close_with(std::string_view code) {
     close_session();
     return std::string(code);
 }

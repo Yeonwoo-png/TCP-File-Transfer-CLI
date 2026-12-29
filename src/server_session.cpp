@@ -8,10 +8,9 @@ namespace tcli {
 namespace {
 
 // Transport calls per turn, so that one busy connection cannot keep the loop.
-constexpr int turn = 64;
+constexpr int calls_per_turn = 64;
 
-// The bytes the peer still owes for the payload or the digest.
-std::size_t clamp(std::size_t space, std::uint64_t left) {
+std::size_t at_most(std::size_t space, std::uint64_t left) {
     return static_cast<std::size_t>(std::min<std::uint64_t>(space, left));
 }
 
@@ -20,7 +19,7 @@ std::size_t clamp(std::size_t space, std::uint64_t left) {
 // Move bytes until the connection has to wait for something, then watch for that.
 void Server::Loop::drive(Connection& connection) {
     for (int steps = 0; !connection.broken; ++steps) {
-        if (steps == turn) {
+        if (steps == calls_per_turn) {
             runnable.push_back(connection.id);
             break;
         }
@@ -46,7 +45,7 @@ void Server::Loop::drive(Connection& connection) {
 
 // Try one transport call. Empty after progress. Otherwise the events to wait for, which
 // are none while the next step is up to a worker and input must stay in the socket.
-std::optional<std::uint32_t> Server::Loop::step(Connection& connection) {
+Server::Loop::WaitEvents Server::Loop::step(Connection& connection) {
     if (!connection.handshaken) {
         const auto status = connection.transport->handshake();
         if (status != IoStatus::ok) {
@@ -95,7 +94,7 @@ std::uint32_t Server::Loop::expect_silence(Connection& connection) {
     return blocked(connection, result.status);
 }
 
-std::optional<std::uint32_t> Server::Loop::write_output(Connection& connection) {
+Server::Loop::WaitEvents Server::Loop::write_output(Connection& connection) {
     // Until the last byte is written the client cannot have the whole reply.
     const auto quiet = expect_silence(connection);
     if (connection.broken) {
@@ -120,12 +119,13 @@ std::optional<std::uint32_t> Server::Loop::write_output(Connection& connection) 
     return std::nullopt;
 }
 
-std::optional<std::uint32_t> Server::Loop::read_frame(Connection& connection) {
+Server::Loop::WaitEvents Server::Loop::read_frame(Connection& connection) {
     const auto result = connection.transport->read(scratch);
     if (result.status != IoStatus::ok) {
         return blocked(connection, result.status);
     }
-    auto decoded = connection.decoder.feed({reinterpret_cast<const char*>(scratch.data()), result.bytes});
+    auto decoded =
+        connection.decoder.feed({reinterpret_cast<const char*>(scratch.data()), result.bytes});
     if (std::holds_alternative<NeedMore>(decoded.outcome)) {
         return std::nullopt;
     }
@@ -147,7 +147,7 @@ std::optional<std::uint32_t> Server::Loop::read_frame(Connection& connection) {
     return std::nullopt;
 }
 
-std::optional<std::uint32_t> Server::Loop::read_body(Connection& connection) {
+Server::Loop::WaitEvents Server::Loop::read_body(Connection& connection) {
     auto& conversation = connection.conversation;
     auto& operation = *operation_of(connection);
     auto& transfer = *operation.transfer;
@@ -166,7 +166,7 @@ std::optional<std::uint32_t> Server::Loop::read_body(Connection& connection) {
     } else {
         space = std::span(transfer.digest).last(static_cast<std::size_t>(left));
     }
-    const auto result = connection.transport->read(space.first(clamp(space.size(), left)));
+    const auto result = connection.transport->read(space.first(at_most(space.size(), left)));
     if (result.status != IoStatus::ok) {
         return blocked(connection, result.status);
     }
@@ -187,12 +187,13 @@ std::optional<std::uint32_t> Server::Loop::read_body(Connection& connection) {
     return std::nullopt;
 }
 
-std::optional<std::uint32_t> Server::Loop::write_body(Connection& connection) {
+Server::Loop::WaitEvents Server::Loop::write_body(Connection& connection) {
     auto& conversation = connection.conversation;
     auto* const operation = operation_of(connection);
     if (conversation.body_part() == BodyPart::digest) {
         // The client may ask for more as soon as it has the digest, so free the slot first.
         if (operation && !operation->transfer->releasing) {
+            operation->transfer->farewell = operation->transfer->digest;
             release(*operation);
             return std::nullopt;
         }

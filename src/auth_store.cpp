@@ -1,5 +1,7 @@
 #include <tcli/auth_store.hpp>
 
+#include "hex.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -19,6 +21,7 @@
 
 #include <sqlite3.h>
 
+#include <tcli/file_descriptor.hpp>
 #include <tcli/sha256.hpp>
 
 namespace tcli {
@@ -118,13 +121,9 @@ void create_private(const std::filesystem::path& file) {
         }
     }
     const auto parent = file.has_parent_path() ? file.parent_path() : ".";
-    const int directory = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    const bool synced = directory >= 0 && fsync(directory) == 0;
-    const int error = errno;
-    if (directory >= 0) {
-        ::close(directory);
-    }
-    if (!synced) {
+    const FileDescriptor directory(::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!directory || fsync(directory.get()) != 0) {
+        const int error = errno;
         fail("cannot synchronize " + parent.string(), error);
     }
 }
@@ -182,17 +181,11 @@ Digest hash_of(std::string_view token) {
 }
 
 std::string make_token() {
-    std::array<unsigned char, 32> random;
+    std::array<std::byte, 32> random;
     if (getrandom(random.data(), random.size(), 0) != static_cast<ssize_t>(random.size())) {
         fail("random token", errno);
     }
-    constexpr std::string_view digits = "0123456789abcdef";
-    std::string token;
-    for (const auto byte : random) {
-        token += digits[byte >> 4];
-        token += digits[byte & 0xf];
-    }
-    return token;
+    return to_hex(random);
 }
 
 } // namespace

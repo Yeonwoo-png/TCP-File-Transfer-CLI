@@ -156,7 +156,8 @@ void anything_else_is_denied() {
 void names_are_checked() {
     const Directory directory;
     AuthStore store(directory.file());
-    for (const auto& name : {""s, std::string(65, 'a'), "a b"s, "a/b"s, "a\0"s, "\xc3\xa9"s, "a\n"s}) {
+    for (const auto& name :
+         {""s, std::string(65, 'a'), "a b"s, "a/b"s, "a\0"s, "\xc3\xa9"s, "a\n"s}) {
         CHECK(fails(store.add_user(name), AuthError::invalid_name));
         CHECK(fails(store.replace_token(name), AuthError::invalid_name));
         CHECK(store.revoke_user(name) == AuthError::invalid_name);
@@ -227,7 +228,7 @@ void other_processes_change_it() {
 }
 
 mode_t mode_of(const fs::path& path) {
-    struct stat info {};
+    struct stat info{};
     CHECK(stat(path.c_str(), &info) == 0);
     return info.st_mode & 0777;
 }
@@ -365,8 +366,8 @@ void creation_can_race() {
         const Directory directory;
         std::vector<std::unique_ptr<Process>> processes;
         for (int i = 0; i < 8; ++i) {
-            processes.push_back(std::make_unique<Process>(
-                std::vector<std::string>{"open", directory.file(), ""}));
+            processes.push_back(
+                std::make_unique<Process>(std::vector<std::string>{"open", directory.file(), ""}));
         }
         for (const auto& process : processes) {
             CHECK(process->wait() == 0);

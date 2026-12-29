@@ -16,13 +16,11 @@ struct Checked {
     bool allowed;
 };
 struct Listed {
-    bool allowed = false;
-    std::variant<ListResult, RequestError, StoreError> page;
+    std::optional<std::variant<ListResult, RequestError, StoreError>> page; // Empty if denied.
 };
 template <class T>
 struct Admitted {
-    bool allowed = false;
-    std::variant<StoreError, T> resource = StoreError::failed;
+    std::optional<std::variant<T, StoreError>> resource; // Empty if denied.
 };
 struct Swept {
     std::vector<Identity> denied;
@@ -53,8 +51,7 @@ Server::Loop::Buffer::Buffer(Counters& counters, std::size_t size)
     : counters_(&counters), bytes_(std::make_unique_for_overwrite<std::byte[]>(size)), size_(size) {
     const auto now = ++counters.buffers;
     auto peak = counters.peak_buffers.load();
-    while (peak < now && !counters.peak_buffers.compare_exchange_weak(peak, now)) {
-    }
+    while (peak < now && !counters.peak_buffers.compare_exchange_weak(peak, now)) {}
 }
 
 Server::Loop::Buffer::~Buffer() {
@@ -104,12 +101,17 @@ void Server::Loop::submit(Operation& operation, Work work, Operation::Handler ha
     deferred.push_back(operation.id.operation);
 }
 
-Server::Loop::Operation& Server::Loop::begin_operation(Connection& connection) {
-    const JobId id{connection.id, next_id++};
+Server::Loop::Operation& Server::Loop::create_operation(std::uint64_t connection_id) {
+    const JobId id{connection_id, next_id++};
     auto operation = std::make_unique<Operation>();
     operation->id = id;
-    connection.operation = id.operation;
     return *operations.emplace(id.operation, std::move(operation)).first->second;
+}
+
+Server::Loop::Operation& Server::Loop::begin_operation(Connection& connection) {
+    auto& operation = create_operation(connection.id);
+    connection.operation = operation.id.operation;
+    return operation;
 }
 
 // Frees the buffers before the slot. The reference dangles afterwards.
@@ -153,11 +155,13 @@ Server::Loop::Connection* Server::Loop::owner_of(const Operation& operation) {
 // says anything else.
 
 void Server::Loop::log_in(Connection& connection, std::string token) {
-    auto job = [&users = identities, token = std::move(token)] { return LoggedIn{users.authenticate(token)}; };
-    submit(begin_operation(connection), std::move(job), &Loop::logged_in);
+    auto job = [&users = identities, token = std::move(token)] {
+        return LoggedIn{users.authenticate(token)};
+    };
+    submit(begin_operation(connection), std::move(job), &Loop::on_login_done);
 }
 
-void Server::Loop::logged_in(Operation& operation, Completion& done) {
+void Server::Loop::on_login_done(Operation& operation, Completion& done) {
     auto* const connection = owner_of(operation);
     end_operation(operation);
     if (!connection) {
@@ -179,11 +183,13 @@ void Server::Loop::logged_in(Operation& operation, Completion& done) {
 void Server::Loop::refuse(Connection& connection, std::string_view code) {
     auto& operation = begin_operation(connection);
     operation.refusal = code;
-    auto job = [&users = identities, identity = connection.identity] { return Checked{users.allowed(identity)}; };
-    submit(operation, std::move(job), &Loop::checked);
+    auto job = [&users = identities, identity = connection.identity] {
+        return Checked{users.allowed(identity)};
+    };
+    submit(operation, std::move(job), &Loop::on_refusal_checked);
 }
 
-void Server::Loop::checked(Operation& operation, Completion& done) {
+void Server::Loop::on_refusal_checked(Operation& operation, Completion& done) {
     auto* const connection = owner_of(operation);
     auto code = std::move(operation.refusal);
     end_operation(operation);
@@ -202,18 +208,18 @@ void Server::Loop::checked(Operation& operation, Completion& done) {
 }
 
 void Server::Loop::list(Connection& connection, List request) {
-    auto job = [&users = identities, &files = store, identity = connection.identity, request = std::move(request)] {
+    auto job = [&users = identities, &files = store, identity = connection.identity,
+                request = std::move(request)] {
         Listed result;
-        result.allowed = users.allowed(identity);
-        if (result.allowed) {
+        if (users.allowed(identity)) {
             result.page = files.list(identity.user, request);
         }
         return result;
     };
-    submit(begin_operation(connection), std::move(job), &Loop::listed);
+    submit(begin_operation(connection), std::move(job), &Loop::on_list_done);
 }
 
-void Server::Loop::listed(Operation& operation, Completion& done) {
+void Server::Loop::on_list_done(Operation& operation, Completion& done) {
     auto* const connection = owner_of(operation);
     end_operation(operation);
     if (!connection) {
@@ -222,11 +228,11 @@ void Server::Loop::listed(Operation& operation, Completion& done) {
     auto* const result = done.result.get_if<Listed>();
     if (!result) {
         connection->broken = true;
-    } else if (!result->allowed) {
+    } else if (!result->page) {
         forbid(*connection);
-    } else if (auto* page = std::get_if<ListResult>(&result->page)) {
+    } else if (auto* page = std::get_if<ListResult>(&*result->page)) {
         reply(*connection, std::move(*page));
-    } else if (const auto* error = std::get_if<RequestError>(&result->page)) {
+    } else if (const auto* error = std::get_if<RequestError>(&*result->page)) {
         reply(*connection, ErrorReply{std::string(wire_code(*error))});
     } else {
         connection->broken = true; // V1 has no code for a store that cannot be read.
@@ -248,10 +254,6 @@ void Server::Loop::sweep() {
         return;
     }
     sweeping = true;
-    const JobId id{0, next_id++};
-    auto operation = std::make_unique<Operation>();
-    operation->id = id;
-    auto& started = *operations.emplace(id.operation, std::move(operation)).first->second;
     auto job = [&authority = identities, sessions = std::move(sessions)] {
         Swept result;
         for (const auto& identity : sessions) {
@@ -261,10 +263,10 @@ void Server::Loop::sweep() {
         }
         return result;
     };
-    submit(started, std::move(job), &Loop::swept);
+    submit(create_operation(0), std::move(job), &Loop::on_sweep_done);
 }
 
-void Server::Loop::swept(Operation& operation, Completion& done) {
+void Server::Loop::on_sweep_done(Operation& operation, Completion& done) {
     end_operation(operation);
     sweeping = false;
     next_sweep = Clock::now() + limits.revocation_sweep;
@@ -288,7 +290,8 @@ void Server::Loop::swept(Operation& operation, Completion& done) {
 // Admission of transfers.
 
 template <class T, class Request>
-void Server::Loop::admit_transfer(Connection& connection, Request request, Operation::Handler handler) {
+void Server::Loop::admit_transfer(Connection& connection, Request request,
+                                  Operation::Handler handler) {
     if (counters.transfers == limits.transfers) {
         refuse(connection, "SERVER_BUSY");
         return;
@@ -296,18 +299,14 @@ void Server::Loop::admit_transfer(Connection& connection, Request request, Opera
     auto& operation = begin_operation(connection);
     operation.transfer = std::make_unique<Transfer>();
     ++counters.transfers;
-    auto job = [&users = identities, &files = store, identity = connection.identity, request = std::move(request)] {
+    auto job = [&users = identities, &files = store, identity = connection.identity,
+                request = std::move(request)] {
         Admitted<T> result;
-        result.allowed = users.allowed(identity);
-        if (result.allowed) {
-            const auto take = [&](auto&& found) {
-                std::visit([&](auto& value) { result.resource.template emplace<std::decay_t<decltype(value)>>(std::move(value)); },
-                           found);
-            };
+        if (users.allowed(identity)) {
             if constexpr (std::is_same_v<T, StagedUpload>) {
-                take(files.begin_upload(identity.user, request));
+                result.resource = files.begin_upload(identity.user, request);
             } else {
-                take(files.open(identity.user, request.filename));
+                result.resource = files.open(identity.user, request.filename);
             }
         }
         return result;
@@ -316,11 +315,11 @@ void Server::Loop::admit_transfer(Connection& connection, Request request, Opera
 }
 
 void Server::Loop::admit(Connection& connection, Upload request) {
-    admit_transfer<StagedUpload>(connection, std::move(request), &Loop::upload_admitted);
+    admit_transfer<StagedUpload>(connection, std::move(request), &Loop::on_upload_admitted);
 }
 
 void Server::Loop::admit(Connection& connection, Download request) {
-    admit_transfer<StoredObject>(connection, std::move(request), &Loop::download_admitted);
+    admit_transfer<StoredObject>(connection, std::move(request), &Loop::on_download_admitted);
 }
 
 // Take over what the job opened. Null when there is nothing left to offer to a client.
@@ -328,8 +327,8 @@ template <class T>
 Server::Loop::Connection* Server::Loop::settle_admission(Operation& operation, Completion& done,
                                                          std::optional<T>& resource) {
     auto* const result = done.result.get_if<Admitted<T>>();
-    if (result) {
-        if (auto* opened = std::get_if<T>(&result->resource)) {
+    if (result && result->resource) {
+        if (auto* opened = std::get_if<T>(&*result->resource)) {
             resource.emplace(std::move(*opened));
         }
     }
@@ -342,10 +341,11 @@ Server::Loop::Connection* Server::Loop::settle_admission(Operation& operation, C
         return nullptr;
     }
     end_operation(operation);
-    const auto* const code = result ? refusal_code(std::get<StoreError>(result->resource)) : nullptr;
-    if (result && !result->allowed) {
+    if (!result) {
+        connection->broken = true;
+    } else if (!result->resource) {
         forbid(*connection);
-    } else if (code) {
+    } else if (const auto* code = refusal_code(std::get<StoreError>(*result->resource))) {
         reply(*connection, ErrorReply{code});
     } else {
         connection->broken = true;
@@ -354,7 +354,7 @@ Server::Loop::Connection* Server::Loop::settle_admission(Operation& operation, C
     return nullptr;
 }
 
-void Server::Loop::upload_admitted(Operation& operation, Completion& done) {
+void Server::Loop::on_upload_admitted(Operation& operation, Completion& done) {
     auto& transfer = *operation.transfer;
     if (auto* connection = settle_admission(operation, done, transfer.staged)) {
         transfer.revision_id = transfer.staged->revision_id();
@@ -362,7 +362,7 @@ void Server::Loop::upload_admitted(Operation& operation, Completion& done) {
     }
 }
 
-void Server::Loop::download_admitted(Operation& operation, Completion& done) {
+void Server::Loop::on_download_admitted(Operation& operation, Completion& done) {
     auto& transfer = *operation.transfer;
     if (auto* connection = settle_admission(operation, done, transfer.object)) {
         transfer.digest = transfer.object->digest();
@@ -402,17 +402,17 @@ void Server::Loop::store_next(Operation& operation) {
             owned.error = owned.staged.write(owned.buffer.content());
             return std::move(owned);
         };
-        submit(operation, std::move(job), &Loop::wrote);
+        submit(operation, std::move(job), &Loop::on_write_done);
     } else if (transfer.complete) {
         auto job = [staged = std::move(*transfer.staged), digest = transfer.digest]() mutable {
             return Published{staged.publish(digest)};
         };
         transfer.staged.reset();
-        submit(operation, std::move(job), &Loop::published);
+        submit(operation, std::move(job), &Loop::on_publish_done);
     }
 }
 
-void Server::Loop::wrote(Operation& operation, Completion& done) {
+void Server::Loop::on_write_done(Operation& operation, Completion& done) {
     auto& transfer = *operation.transfer;
     auto* const result = done.result.get_if<Written>();
     if (result) {
@@ -433,7 +433,7 @@ void Server::Loop::wrote(Operation& operation, Completion& done) {
     }
 }
 
-void Server::Loop::published(Operation& operation, Completion& done) {
+void Server::Loop::on_publish_done(Operation& operation, Completion& done) {
     const auto revision_id = std::move(operation.transfer->revision_id);
     auto* const connection = owner_of(operation);
     end_operation(operation);
@@ -441,7 +441,8 @@ void Server::Loop::published(Operation& operation, Completion& done) {
         return;
     }
     const auto* const result = done.result.get_if<Published>();
-    if (!result || result->error == StoreError::digest_mismatch || result->error == StoreError::uncertain) {
+    if (!result || result->error == StoreError::digest_mismatch ||
+        result->error == StoreError::uncertain) {
         connection->broken = true;
     } else if (result->error) {
         reply(*connection, ErrorReply{"STORE_FAILED"});
@@ -458,7 +459,8 @@ void Server::Loop::read_ahead(Operation& operation) {
     }
     const auto wanted = std::min<std::uint64_t>(transfer.unread, limits.buffer_size);
     transfer.unread -= wanted;
-    ReadBack owned{std::exchange(transfer.object, std::nullopt), std::move(transfer.spare.back()), false};
+    ReadBack owned{std::exchange(transfer.object, std::nullopt), std::move(transfer.spare.back()),
+                   false};
     transfer.spare.pop_back();
     auto job = [owned = std::move(owned), wanted, last = transfer.unread == 0]() mutable {
         auto space = owned.buffer.space().first(static_cast<std::size_t>(wanted));
@@ -476,10 +478,10 @@ void Server::Loop::read_ahead(Operation& operation) {
         }
         return std::move(owned);
     };
-    submit(operation, std::move(job), &Loop::read);
+    submit(operation, std::move(job), &Loop::on_read_done);
 }
 
-void Server::Loop::read(Operation& operation, Completion& done) {
+void Server::Loop::on_read_done(Operation& operation, Completion& done) {
     auto& transfer = *operation.transfer;
     auto* const result = done.result.get_if<ReadBack>();
     if (result && result->object) {
@@ -524,16 +526,17 @@ void Server::Loop::release(Operation& operation) {
         std::erase(deferred, operation.id.operation);
         operation.job = Operation::Job::none;
     }
-    Discard discard{std::exchange(transfer.staged, std::nullopt), std::exchange(transfer.object, std::nullopt),
+    Discard discard{std::exchange(transfer.staged, std::nullopt),
+                    std::exchange(transfer.object, std::nullopt),
                     std::exchange(operation.deferred, std::nullopt)};
     if (discard.staged || discard.object || discard.cancelled) {
-        submit(operation, std::move(discard), &Loop::released);
+        submit(operation, std::move(discard), &Loop::on_release_done);
     } else {
         finish_release(operation);
     }
 }
 
-void Server::Loop::released(Operation& operation, Completion&) {
+void Server::Loop::on_release_done(Operation& operation, Completion&) {
     auto* const connection = owner_of(operation);
     finish_release(operation);
     if (connection) {
@@ -545,15 +548,14 @@ void Server::Loop::released(Operation& operation, Completion&) {
 void Server::Loop::finish_release(Operation& operation) {
     auto* const connection = owner_of(operation);
     const auto farewell = std::move(operation.transfer->farewell);
-    const auto digest = operation.transfer->digest;
     end_operation(operation);
-    if (!connection) {
+    if (!connection || !farewell) {
         return;
     }
-    if (farewell) {
-        reply(*connection, *farewell);
+    if (const auto* digest = std::get_if<Digest>(&*farewell)) {
+        connection->output.assign(reinterpret_cast<const char*>(digest->data()), digest->size());
     } else {
-        connection->output.assign(reinterpret_cast<const char*>(digest.data()), digest.size());
+        reply(*connection, std::get<Message>(*farewell));
     }
 }
 

@@ -274,11 +274,11 @@ void listing_must_advance() {
 
 void broken_replies_close_the_session() {
     const std::string cases[] = {
-        "XCLI\x01\x09\x00\x00\x00\x00\x00\x02{}"s,   // Bad magic.
-        "TCLI\x01\x08\x00\x00\x00\x01\x00\x01"s,     // Oversized metadata.
-        "TCLI\x01\x08\x00\x00\x00\x00\x00\x02{]"s,   // Malformed JSON.
-        frame(Success{}),                            // The wrong reply.
-        frame(ListResult{}).substr(0, 13),           // Cut short.
+        "XCLI\x01\x09\x00\x00\x00\x00\x00\x02{}"s, // Bad magic.
+        "TCLI\x01\x08\x00\x00\x00\x01\x00\x01"s,   // Oversized metadata.
+        "TCLI\x01\x08\x00\x00\x00\x00\x00\x02{]"s, // Malformed JSON.
+        frame(Success{}),                          // The wrong reply.
+        frame(ListResult{}).substr(0, 13),         // Cut short.
     };
     for (const auto& bytes : cases) {
         const bool cut = &bytes == std::end(cases) - 1;
@@ -754,9 +754,8 @@ void broken_downloads_leave_nothing() {
         (void)peer.rest();
     });
     run("connection_lost", Session::idle(), [](Peer& peer) { peer.write("ab"); });
-    run("connection_lost", Session::idle(), [](Peer& peer) {
-        peer.write("abc" + std::string(abc_digest.substr(0, 31)));
-    });
+    run("connection_lost", Session::idle(),
+        [](Peer& peer) { peer.write("abc" + std::string(abc_digest.substr(0, 31))); });
     run("timeout", with_timeout(100ms), [&](Peer& peer) {
         peer.write("ab");
         wait_for_close(peer);

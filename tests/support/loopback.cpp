@@ -101,7 +101,8 @@ TransportFactory LoopbackOptions::plain(IoCaps caps) {
     return [caps](int socket) { return std::make_unique<PlainTransport>(socket, caps); };
 }
 
-Loopback::Loopback(LoopbackOptions options) : store_(root_.path() / "store", std::move(options.hooks)) {
+Loopback::Loopback(LoopbackOptions options)
+    : store_(root_.path() / "store", std::move(options.hooks)) {
     const int listener = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     CHECK(listener >= 0);
     sockaddr_in address{};

@@ -5,29 +5,24 @@
 #include <system_error>
 
 #include <sys/eventfd.h>
-#include <unistd.h>
 
 namespace tcli {
 
 Workers::Event::Event() : fd(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) {
-    if (fd < 0) {
+    if (!fd) {
         throw std::system_error(errno, std::generic_category(), "eventfd");
     }
 }
 
-Workers::Event::~Event() {
-    ::close(fd);
-}
-
 // The only expected failure is a saturated counter, which is already readable.
 void Workers::Event::signal() const noexcept {
-    static_cast<void>(::eventfd_write(fd, 1));
+    static_cast<void>(::eventfd_write(fd.get(), 1));
 }
 
 // The count combines signals of both kinds, so it says nothing about how many results wait.
 void Workers::Event::clear() const noexcept {
     eventfd_t count = 0;
-    static_cast<void>(::eventfd_read(fd, &count));
+    static_cast<void>(::eventfd_read(fd.get(), &count));
 }
 
 Workers::Workers(std::size_t threads, std::size_t queue_capacity, std::size_t completion_capacity)

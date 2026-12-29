@@ -39,8 +39,12 @@ void* operator new[](std::size_t size) {
     }
     throw std::bad_alloc();
 }
-void operator delete[](void* memory) noexcept { std::free(memory); }
-void operator delete[](void* memory, std::size_t) noexcept { std::free(memory); }
+void operator delete[](void* memory) noexcept {
+    std::free(memory);
+}
+void operator delete[](void* memory, std::size_t) noexcept {
+    std::free(memory);
+}
 
 namespace {
 
@@ -92,7 +96,8 @@ public:
     Raw& operator=(const Raw&) = delete;
 
     void write(std::string_view bytes) {
-        CHECK(send(socket_, bytes.data(), bytes.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(bytes.size()));
+        CHECK(send(socket_, bytes.data(), bytes.size(), MSG_NOSIGNAL) ==
+              static_cast<ssize_t>(bytes.size()));
     }
 
     // The next frame, and nothing after it.
@@ -192,7 +197,8 @@ public:
         return {std::istreambuf_iterator<char>(file), {}};
     }
     bool holds_only(std::size_t count) const {
-        return std::distance(fs::directory_iterator(directory_.path()), {}) == static_cast<std::ptrdiff_t>(count);
+        return std::distance(fs::directory_iterator(directory_.path()), {}) ==
+               static_cast<std::ptrdiff_t>(count);
     }
 
 private:
@@ -282,7 +288,8 @@ void an_invalid_limit_is_refused() {
     limits.transfers = 0;
     bool refused = false;
     try {
-        Server server(socket(AF_INET, SOCK_STREAM, 0), LoopbackOptions::plain(), identities, store, limits);
+        Server server(socket(AF_INET, SOCK_STREAM, 0), LoopbackOptions::plain(), identities, store,
+                      limits);
     } catch (const std::invalid_argument&) {
         refused = true;
     }
@@ -505,7 +512,8 @@ void bad_requests_leave_the_session_usable() {
         CHECK(peer.expect() == error(code));
     }
     const auto long_name = R"({"filename":")" + std::string(256, 'x') + R"("})";
-    peer.write("TCLI\x01\x03\x00\x00\x00\x00\x01"s + static_cast<char>(long_name.size() - 256) + long_name);
+    peer.write("TCLI\x01\x03\x00\x00\x00\x00\x01"s + static_cast<char>(long_name.size() - 256) +
+               long_name);
     CHECK(peer.expect() == error("INVALID_NAME"));
     CHECK(peer.ask(List{}) == Message{ListResult{}});
     CHECK(server.server().stats().peak_payload_buffers == 0);
@@ -515,11 +523,13 @@ void broken_framing_closes_the_session() {
     Loopback server;
     const std::string cases[] = {
         "TCLI\x01\x04\x00\x00\x00\x01\x00\x01"s, // 65,537 bytes of metadata, none of them sent.
-        "XCLI\x01\x04\x00\x00\x00\x00\x00\x02"s, "TCLI\x02\x04\x00\x00\x00\x00\x00\x02"s,
-        "TCLI\x01\x0c\x00\x00\x00\x00\x00\x02"s, "TCLI\x01\x04\x00\x01\x00\x00\x00\x02"s,
-        frame(Cancel{}),                         // Nothing to cancel.
-        frame(Success{}),                        // Not a client's frame.
-        frame(Auth{"token-alice"}),              // Already logged in.
+        "XCLI\x01\x04\x00\x00\x00\x00\x00\x02"s,
+        "TCLI\x02\x04\x00\x00\x00\x00\x00\x02"s,
+        "TCLI\x01\x0c\x00\x00\x00\x00\x00\x02"s,
+        "TCLI\x01\x04\x00\x01\x00\x00\x00\x02"s,
+        frame(Cancel{}),            // Nothing to cancel.
+        frame(Success{}),           // Not a client's frame.
+        frame(Auth{"token-alice"}), // Already logged in.
     };
     for (const auto& bytes : cases) {
         Raw peer(server, "alice");
@@ -534,7 +544,8 @@ void early_bytes_close_the_session() {
     Loopback server;
     const auto body = "abc" + digest_of("abc");
     for (const auto& bytes : {frame(Upload{"a", 3}) + body, frame(List{}) + frame(List{}),
-                              frame(Download{"a"}) + frame(Ready{}), "TCLI\x01\x04\x00\x00\x00\x00\x00\x02{]"s + frame(List{})}) {
+                              frame(Download{"a"}) + frame(Ready{}),
+                              "TCLI\x01\x04\x00\x00\x00\x00\x00\x02{]"s + frame(List{})}) {
         Raw peer(server, "alice");
         peer.write(bytes);
         CHECK(peer.ended());
@@ -545,7 +556,8 @@ void early_bytes_close_the_session() {
 
     // The same in two writes, while the request is with a worker.
     server.identities.admission.close();
-    for (const Message& request : {Message{Upload{"a", 3}}, Message{List{}}, Message{Download{"a"}}}) {
+    for (const Message& request :
+         {Message{Upload{"a", 3}}, Message{List{}}, Message{Download{"a"}}}) {
         Raw peer(server, "alice");
         peer.write(frame(request));
         server.identities.admission.await_arrivals(1);
@@ -1015,7 +1027,8 @@ void stop_finishes_complete_submissions() {
         }
     };
     Loopback server(std::move(options));
-    Raw idle(server, "alice"), partial(server, "alice"), whole(server, "alice"), orphan(server, "alice");
+    Raw idle(server, "alice"), partial(server, "alice"), whole(server, "alice"),
+        orphan(server, "alice");
     (void)partial.start_upload("partial", 3);
     partial.write("abc");
     const auto revision = whole.start_upload("whole", 3);
@@ -1026,7 +1039,7 @@ void stop_finishes_complete_submissions() {
     orphan.close();
 
     interrupted = &server.server();
-    struct sigaction action {}, previous{};
+    struct sigaction action{}, previous{};
     action.sa_handler = [](int) { interrupted->stop(); };
     CHECK(sigaction(SIGUSR1, &action, &previous) == 0);
     CHECK(raise(SIGUSR1) == 0);
@@ -1055,7 +1068,9 @@ public:
     explicit HoardingTransport(int socket) : inner_(socket) {}
 
     int fd() const override { return inner_.fd(); }
-    IoStatus handshake() override { return ++handshakes_ < 3 ? IoStatus::want_write : IoStatus::ok; }
+    IoStatus handshake() override {
+        return ++handshakes_ < 3 ? IoStatus::want_write : IoStatus::ok;
+    }
     IoResult read(std::span<std::byte> buffer) override {
         if (held_.empty()) {
             held_.resize(65536);

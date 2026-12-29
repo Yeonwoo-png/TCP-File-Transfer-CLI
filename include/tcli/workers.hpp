@@ -15,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+#include <tcli/file_descriptor.hpp>
+
 namespace tcli {
 
 // Routes a result back to its operation. Neither number is ever reused.
@@ -128,7 +130,7 @@ public:
     Workers(const Workers&) = delete;
     Workers& operator=(const Workers&) = delete;
 
-    [[nodiscard]] int event_fd() const { return event_.fd; }
+    [[nodiscard]] int event_fd() const { return event_.fd.get(); }
 
     // Never waits. On false nothing is reserved and the work is still the caller's: retry
     // after the next wakeup or settlement. Settling does not signal event_fd().
@@ -144,14 +146,11 @@ public:
 private:
     struct Event {
         Event();
-        ~Event();
-        Event(const Event&) = delete;
-        Event& operator=(const Event&) = delete;
 
         void signal() const noexcept;
         void clear() const noexcept;
 
-        int fd;
+        FileDescriptor fd;
     };
     struct Job {
         JobId id;

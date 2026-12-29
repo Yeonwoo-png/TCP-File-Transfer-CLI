@@ -40,13 +40,17 @@
 ssize_t real_read(int, void*, std::size_t) asm("__real_read");
 ssize_t real_write(int, const void*, std::size_t) asm("__real_write");
 int real_signal(int, eventfd_t) asm("__real_eventfd_write");
-bool real_submit(tcli::Workers&, tcli::JobId, tcli::Work&) asm("__real__ZN4tcli7Workers10try_submitENS_5JobIdERNS_4WorkE");
-std::vector<tcli::Completion> real_take(tcli::Workers&) asm("__real__ZN4tcli7Workers16take_completionsEv");
+bool real_submit(tcli::Workers&, tcli::JobId,
+                 tcli::Work&) asm("__real__ZN4tcli7Workers10try_submitENS_5JobIdERNS_4WorkE");
+std::vector<tcli::Completion>
+real_take(tcli::Workers&) asm("__real__ZN4tcli7Workers16take_completionsEv");
 ssize_t wrapped_read(int, void*, std::size_t) asm("__wrap_read");
 ssize_t wrapped_write(int, const void*, std::size_t) asm("__wrap_write");
 int wrapped_signal(int, eventfd_t) asm("__wrap_eventfd_write");
-bool wrapped_submit(tcli::Workers&, tcli::JobId, tcli::Work&) asm("__wrap__ZN4tcli7Workers10try_submitENS_5JobIdERNS_4WorkE");
-std::vector<tcli::Completion> wrapped_take(tcli::Workers&) asm("__wrap__ZN4tcli7Workers16take_completionsEv");
+bool wrapped_submit(tcli::Workers&, tcli::JobId,
+                    tcli::Work&) asm("__wrap__ZN4tcli7Workers10try_submitENS_5JobIdERNS_4WorkE");
+std::vector<tcli::Completion>
+wrapped_take(tcli::Workers&) asm("__wrap__ZN4tcli7Workers16take_completionsEv");
 
 namespace {
 
@@ -169,7 +173,8 @@ public:
             }
         }
         for (const auto& done : all) {
-            if (const auto forged = std::ranges::find(forged_running_, done.id); forged != forged_running_.end()) {
+            if (const auto forged = std::ranges::find(forged_running_, done.id);
+                forged != forged_running_.end()) {
                 forged_running_.erase(forged);
                 ++forged_taken_;
             } else {
@@ -183,10 +188,18 @@ public:
 
     // The last job the loop tried to submit. Right after the reply to a request that ran
     // alone, this identifies the request's operation.
-    JobId latest() { return locked([&] { return latest_; }); }
-    int accepted(const JobId& id) { return locked([&] { return accepted_[id.operation]; }); }
-    int refused(const JobId& id) { return locked([&] { return refused_[id.operation]; }); }
-    int taken(const JobId& id) { return locked([&] { return taken_[id.operation]; }); }
+    JobId latest() {
+        return locked([&] { return latest_; });
+    }
+    int accepted(const JobId& id) {
+        return locked([&] { return accepted_[id.operation]; });
+    }
+    int refused(const JobId& id) {
+        return locked([&] { return refused_[id.operation]; });
+    }
+    int taken(const JobId& id) {
+        return locked([&] { return taken_[id.operation]; });
+    }
     void await_accepted(const JobId& id, int count) {
         await([&] { return accepted_[id.operation] >= count; });
     }
@@ -803,7 +816,8 @@ void a_late_result_misses_the_next_owner_of_the_descriptor(Late kind) {
     Raw bystander(server, "held");
     std::vector<FileInfo> expected{{"stored", bytes.size(), bystander.upload("stored", bytes)}};
 
-    const int next = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0); // Before A's, to stay out of the way.
+    const int next =
+        ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0); // Before A's, to stay out of the way.
     CHECK(next >= 0);
     auto a = std::make_unique<Raw>(server.connect());
     if (kind != Late::login) {
@@ -834,7 +848,8 @@ void a_late_result_misses_the_next_owner_of_the_descriptor(Late kind) {
         release = [] { disk_writes.release(); };
         break;
     case Late::publish:
-        expected.insert(expected.begin(), {"new", bytes.size(), a->start_upload("new", bytes.size())});
+        expected.insert(expected.begin(),
+                        {"new", bytes.size(), a->start_upload("new", bytes.size())});
         publishing.close();
         hold_publish = true;
         a->write(bytes + digest_of(bytes));
@@ -1035,7 +1050,8 @@ public:
         }
         CHECK(published > 50 && finished_downloads_ > 50 && broken_downloads_ > 10 && refused_ > 0);
         const auto objects = server.root() / "store" / "objects";
-        CHECK(static_cast<std::size_t>(std::distance(fs::directory_iterator(objects), {})) == published + 1); // And "up".
+        CHECK(static_cast<std::size_t>(std::distance(fs::directory_iterator(objects), {})) ==
+              published + 1); // And "up".
     }
 
     static std::string content(std::uint64_t size) {
@@ -1063,7 +1079,8 @@ private:
         expect_code(refusal->code);
     }
     void expect_code(const std::string& code) {
-        const std::set<std::string> codes{"SERVER_BUSY", "NAME_BUSY", "ALREADY_EXISTS", "NOT_FOUND", "FORBIDDEN"};
+        const std::set<std::string> codes{"SERVER_BUSY", "NAME_BUSY", "ALREADY_EXISTS", "NOT_FOUND",
+                                          "FORBIDDEN"};
         CHECK(codes.contains(code));
         refused_ += code == "FORBIDDEN" ? 1 : 0;
     }
@@ -1087,7 +1104,8 @@ private:
                     rig_.server.identities.revoke(user);
                 }
                 for (int i = 0; i < 3 && client.ready(); ++i) {
-                    use_client(client, user, files.path(), "f" + std::to_string(pick(200)), pick(5));
+                    use_client(client, user, files.path(), "f" + std::to_string(pick(200)),
+                               pick(5));
                 }
             } else {
                 Raw peer(rig_.server.connect());
@@ -1112,12 +1130,13 @@ private:
         }
     }
 
-    void use_client(Client& client, const std::string& user, const fs::path& files, const std::string& name,
-                    unsigned action) {
+    void use_client(Client& client, const std::string& user, const fs::path& files,
+                    const std::string& name, unsigned action) {
         if (action == 0) {
             const auto page = client.list_page();
             if (const auto* failure = std::get_if<ClientError>(&page)) {
-                failure->from_server ? expect_code(failure->code) : CHECK(failure->code == "connection_lost");
+                failure->from_server ? expect_code(failure->code)
+                                     : CHECK(failure->code == "connection_lost");
             }
         } else if (action <= 2) {
             const auto size = unique_size();
@@ -1129,14 +1148,16 @@ private:
                 expect_code(outcome.code);
             } else {
                 // The sweep closed the idle session. An admitted upload always finishes.
-                CHECK(outcome.kind == UploadOutcome::failed_before_submission && outcome.revision_id.empty());
+                CHECK(outcome.kind == UploadOutcome::failed_before_submission &&
+                      outcome.revision_id.empty());
             }
         } else {
             fs::remove(files / "copy");
             const auto outcome = client.download(name, files / "copy");
             if (outcome.kind == DownloadOutcome::saved) {
                 std::ifstream copy(files / "copy", std::ios::binary);
-                CHECK(std::string(std::istreambuf_iterator<char>(copy), {}) == content(outcome.info->file_size));
+                CHECK(std::string(std::istreambuf_iterator<char>(copy), {}) ==
+                      content(outcome.info->file_size));
                 ++finished_downloads_;
             } else if (outcome.kind == DownloadOutcome::rejected) {
                 expect_code(outcome.code);
@@ -1148,7 +1169,8 @@ private:
 
     // One exchange that ends early in one way or another.
     template <class Pick>
-    void misbehave(Raw& peer, const std::string& user, const std::string& name, unsigned action, const Pick& pick) {
+    void misbehave(Raw& peer, const std::string& user, const std::string& name, unsigned action,
+                   const Pick& pick) {
         if (action == 0) { // Leave before the reply.
             const Message requests[] = {Upload{name, 10}, Download{name}, List{}};
             (void)peer.try_write(frame(requests[pick(3)]));
@@ -1168,7 +1190,8 @@ private:
             const auto body = content(size) + digest_of(content(size));
             if (action <= 2) { // Stop anywhere before the end.
                 record(user, *ready->revision_id, Fate::discarded);
-                peer.write(std::string_view(body).substr(0, pick(static_cast<unsigned>(body.size()))));
+                peer.write(
+                    std::string_view(body).substr(0, pick(static_cast<unsigned>(body.size()))));
             } else if (action == 3) { // Leave without the reply.
                 record(user, *ready->revision_id, Fate::published);
                 peer.write(body);
@@ -1254,8 +1277,8 @@ int main() {
         an_unhandled_result_defers_the_next_job(disconnect);
     }
 
-    for (const auto kind : {Late::login, Late::list, Late::upload_admission, Late::download_admission, Late::write,
-                            Late::publish, Late::read}) {
+    for (const auto kind : {Late::login, Late::list, Late::upload_admission,
+                            Late::download_admission, Late::write, Late::publish, Late::read}) {
         a_late_result_misses_the_next_owner_of_the_descriptor(kind);
     }
     mismatched_results_leave_the_operation_alone();

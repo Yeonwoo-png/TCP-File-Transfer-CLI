@@ -48,15 +48,15 @@ Certificate make_certificate(const std::string& name, EVP_PKEY* key, X509* issue
     std::int64_t serial = 0;
     require(RAND_bytes(reinterpret_cast<unsigned char*>(&serial), 7) == 1);
     const std::unique_ptr<X509_NAME, decltype(&X509_NAME_free)> subject(X509_NAME_new(),
-                                                                       X509_NAME_free);
-    require(subject &&
-            X509_NAME_add_entry_by_txt(subject.get(), "CN", MBSTRING_UTF8,
-                                       reinterpret_cast<const unsigned char*>(name.c_str()), -1,
-                                       -1, 0) == 1);
+                                                                        X509_NAME_free);
+    require(subject && X509_NAME_add_entry_by_txt(
+                           subject.get(), "CN", MBSTRING_UTF8,
+                           reinterpret_cast<const unsigned char*>(name.c_str()), -1, -1, 0) == 1);
     require(X509_set_version(cert, X509_VERSION_3) == 1 &&
             ASN1_INTEGER_set_int64(X509_get_serialNumber(cert), serial) == 1 &&
             X509_set_subject_name(cert, subject.get()) == 1 &&
-            X509_set_issuer_name(cert, issuer ? X509_get_subject_name(issuer) : subject.get()) == 1 &&
+            X509_set_issuer_name(cert, issuer ? X509_get_subject_name(issuer) : subject.get()) ==
+                1 &&
             X509_gmtime_adj(X509_getm_notBefore(cert), leaf ? leaf->starts_in : -3600) &&
             X509_gmtime_adj(X509_getm_notAfter(cert), leaf ? leaf->ends_in : 3600) &&
             X509_set_pubkey(cert, key) == 1);

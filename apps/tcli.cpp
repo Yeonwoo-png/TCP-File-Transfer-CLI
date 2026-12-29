@@ -1,4 +1,6 @@
 // The interactive client.
+#include "connect.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -15,14 +17,11 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <thread>
 #include <utility>
 #include <vector>
 
-#include <netdb.h>
 #include <poll.h>
 #include <sys/eventfd.h>
-#include <sys/socket.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -285,109 +284,6 @@ std::optional<std::vector<std::string>> split(std::string_view line) {
     return words;
 }
 
-// False once the deadline has passed. Throws if interrupted.
-bool wait_for(int fd, short events, Clock::time_point deadline) {
-    while (true) {
-        const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
-        if (left.count() <= 0) {
-            return false;
-        }
-        pollfd watched[] = {{fd, events, 0}, {interrupt_fd, POLLIN, 0}};
-        const int count = poll(watched, 2, static_cast<int>(left.count()));
-        if (count < 0 && errno != EINTR) {
-            throw std::system_error(errno, std::generic_category(), "poll");
-        }
-        if (count > 0) {
-            if (watched[1].revents != 0) {
-                throw std::runtime_error("cancelled");
-            }
-            return true;
-        }
-    }
-}
-
-struct Lookup {
-    Lookup() : done(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {
-        if (done < 0) {
-            throw std::system_error(errno, std::generic_category(), "eventfd");
-        }
-    }
-    Lookup(const Lookup&) = delete;
-    Lookup& operator=(const Lookup&) = delete;
-    ~Lookup() {
-        if (found) {
-            freeaddrinfo(found);
-        }
-        ::close(done);
-    }
-
-    int done;
-    int error = 0;
-    addrinfo* found = nullptr;
-};
-
-// getaddrinfo can neither time out nor be interrupted, so a thread runs it. If nobody waits
-// any longer, the thread keeps the lookup alive until it ends.
-std::shared_ptr<Lookup> look_up(const Options& options, Clock::time_point deadline) {
-    auto lookup = std::make_shared<Lookup>();
-    std::thread([lookup, host = options.host, port = options.port] {
-        addrinfo hints{};
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        lookup->error = getaddrinfo(host.c_str(), port.c_str(), &hints, &lookup->found);
-        (void)eventfd_write(lookup->done, 1);
-    }).detach();
-    eventfd_t count = 0;
-    // Reading the event also makes the thread's results visible here.
-    if (!wait_for(lookup->done, POLLIN, deadline) || eventfd_read(lookup->done, &count) != 0) {
-        throw std::runtime_error("timed out looking up " + options.host);
-    }
-    if (lookup->error != 0) {
-        throw std::runtime_error(gai_strerror(lookup->error));
-    }
-    return lookup;
-}
-
-int connect_socket(const Options& options, Clock::time_point deadline) {
-    const auto lookup = look_up(options, deadline);
-    int untried = 0;
-    for (const auto* address = lookup->found; address != nullptr; address = address->ai_next) {
-        ++untried;
-    }
-    int error = 0;
-    for (const auto* address = lookup->found; address != nullptr; address = address->ai_next) {
-        // Share the time that is left, so that one dead address cannot use all of it.
-        const auto now = Clock::now();
-        const auto limit = now + (deadline - now) / untried--;
-        const int fd = ::socket(address->ai_family,
-                                address->ai_socktype | SOCK_CLOEXEC | SOCK_NONBLOCK,
-                                address->ai_protocol);
-        if (fd < 0) {
-            error = errno;
-            continue;
-        }
-        error = ::connect(fd, address->ai_addr, address->ai_addrlen) == 0 ? 0 : errno;
-        if (error == EINPROGRESS) {
-            try {
-                socklen_t size = sizeof(error);
-                if (!wait_for(fd, POLLOUT, limit)) {
-                    error = ETIMEDOUT;
-                } else if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) != 0) {
-                    error = errno;
-                }
-            } catch (...) {
-                ::close(fd);
-                throw;
-            }
-        }
-        if (error == 0) {
-            return fd;
-        }
-        ::close(fd);
-    }
-    throw std::system_error(error, std::generic_category(), "connect");
-}
-
 class Session {
 public:
     Session(Options options, std::string token)
@@ -396,19 +292,24 @@ public:
     // Throws std::runtime_error with a printable reason.
     void connect() {
         const auto deadline = Clock::now() + options_.timeout;
-        auto transport = tls_.connect(connect_socket(options_, deadline), options_.host);
+        auto transport =
+            tls_.connect(connect_to(options_.host, options_.port, deadline, interrupt_fd).release(),
+                         options_.host);
         // Handshake here instead of in Client, to be able to say why it failed.
         for (auto status = transport->handshake(); status != IoStatus::ok;
              status = transport->handshake()) {
             if (status == IoStatus::closed || status == IoStatus::failed) {
                 throw std::runtime_error("TLS: " + std::string(transport->failure()));
             }
-            if (!wait_for(transport->fd(), status == IoStatus::want_read ? POLLIN : POLLOUT, deadline)) {
+            const auto events =
+                static_cast<short>(status == IoStatus::want_read ? POLLIN : POLLOUT);
+            if (!wait_until_ready(transport->fd(), events, deadline, interrupt_fd)) {
                 throw std::runtime_error("TLS: timed out");
             }
         }
         auto client = std::make_unique<Client>(
-            std::move(transport), ClientOptions{.timeout = options_.timeout, .cancel_fd = interrupt_fd});
+            std::move(transport),
+            ClientOptions{.timeout = options_.timeout, .cancel_fd = interrupt_fd});
         if (const auto error = client->login(token_)) {
             throw std::runtime_error("login: " + printable(error->code));
         }
@@ -419,9 +320,9 @@ public:
     bool run(const std::vector<std::string>& words) {
         const auto& command = words.front();
         const auto arguments = words.size() - 1;
-        const bool known = (command == "list" && arguments == 0) ||
-                           ((command == "upload" || command == "download") &&
-                            (arguments == 1 || arguments == 2));
+        const bool known =
+            (command == "list" && arguments == 0) ||
+            ((command == "upload" || command == "download") && (arguments == 1 || arguments == 2));
         if (!known) {
             std::cerr << "Not a command, or the wrong number of arguments. Try help.\n";
             return false;
@@ -522,19 +423,88 @@ private:
     std::vector<std::pair<std::string, std::string>> unknown_; // Name and revision ID.
 };
 
-int run(const std::vector<std::string>& arguments) {
-    const auto options = parse_options(arguments);
+void install_signal_handlers() {
     interrupt_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (interrupt_fd < 0) {
         throw std::system_error(errno, std::generic_category(), "eventfd");
     }
-    struct sigaction action {};
+    struct sigaction action{};
     action.sa_handler = on_signal;
     for (const int number : {SIGINT, SIGTERM, SIGHUP, SIGQUIT}) {
         sigaction(number, &action, nullptr);
     }
     signal(SIGPIPE, SIG_IGN); // Report a closed output like any other failed one.
+}
 
+enum class Next { succeeded, failed, quit };
+
+Next execute(Session& session, std::string_view line) {
+    const auto words = split(line);
+    if (!words) {
+        std::cerr << "A quote or backslash is unfinished.\n";
+        return Next::failed;
+    }
+    if (words->empty()) {
+        return Next::succeeded;
+    }
+    if (words->front() == "quit" || words->front() == "exit") {
+        return Next::quit;
+    }
+    if (words->front() == "help") {
+        std::cout << commands;
+        return Next::succeeded;
+    }
+    try {
+        return session.run(*words) ? Next::succeeded : Next::failed;
+    } catch (const std::exception& error) {
+        std::cerr << "Failed: " << error.what() << '\n';
+        return Next::failed;
+    }
+}
+
+// Runs commands until the input ends, and returns the exit status. Ctrl-C ends the program
+// only if nobody is there to type the next command. Any other signal always does.
+int run_commands(Session& session, LineReader& input, bool interactive) {
+    int status = 0;
+    std::string line;
+    while (true) {
+        if (interactive) {
+            std::cout << "tcli> ";
+        }
+        if (!std::cout.flush()) {
+            return 1; // main reports it.
+        }
+        const auto read = input.next(line);
+        if (quit_signal != 0) {
+            return 128 + quit_signal;
+        }
+        if (read == LineReader::Status::interrupted) {
+            std::cout << '\n';
+            if (!interactive) {
+                return 128 + SIGINT;
+            }
+            continue;
+        }
+        if (read == LineReader::Status::end) {
+            return status;
+        }
+        const auto next = execute(session, line);
+        if (next == Next::quit) {
+            return status;
+        }
+        if (next == Next::failed) {
+            status = 1;
+        }
+        // The interrupt was for that command, not for the next one.
+        if (take_interrupt() && (!interactive || quit_signal != 0)) {
+            return 128 + (quit_signal != 0 ? quit_signal : SIGINT);
+        }
+    }
+}
+
+int run(const std::vector<std::string>& arguments) {
+    const auto options = parse_options(arguments);
+    install_signal_handlers();
     const bool interactive = isatty(STDIN_FILENO) == 1;
     LineReader input;
     Session session(options, read_token(options, input, interactive));
@@ -542,63 +512,9 @@ int run(const std::vector<std::string>& arguments) {
     if (interactive) {
         std::cout << "Connected to " << options.host << ". Type help for the commands.\n";
     }
-
-    bool succeeded = true;
-    std::string line;
-    while (true) {
-        if (interactive) {
-            std::cout << "tcli> ";
-        }
-        if (!std::cout.flush()) {
-            session.leave();
-            throw std::runtime_error("cannot write to standard output");
-        }
-        const auto status = input.next(line);
-        if (quit_signal != 0) {
-            session.leave();
-            return 128 + quit_signal;
-        }
-        if (status == LineReader::Status::interrupted) {
-            std::cout << '\n';
-            if (!interactive) {
-                session.leave();
-                return 130;
-            }
-            continue;
-        }
-        if (status == LineReader::Status::end) {
-            break;
-        }
-        const auto words = split(line);
-        if (!words) {
-            std::cerr << "A quote or backslash is unfinished.\n";
-            succeeded = false;
-            continue;
-        }
-        if (words->empty()) {
-            continue;
-        }
-        if (words->front() == "quit" || words->front() == "exit") {
-            break;
-        }
-        if (words->front() == "help") {
-            std::cout << commands;
-            continue;
-        }
-        try {
-            succeeded = session.run(*words) && succeeded;
-        } catch (const std::exception& error) {
-            std::cerr << "Failed: " << error.what() << '\n';
-            succeeded = false;
-        }
-        // The interrupt was for that command, not for the next one.
-        if (take_interrupt() && (!interactive || quit_signal != 0)) {
-            session.leave();
-            return 128 + (quit_signal != 0 ? quit_signal : SIGINT);
-        }
-    }
+    const int status = run_commands(session, input, interactive);
     session.leave();
-    return succeeded ? 0 : 1;
+    return status;
 }
 
 } // namespace
