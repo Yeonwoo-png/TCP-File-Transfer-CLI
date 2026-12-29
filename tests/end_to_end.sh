@@ -49,10 +49,10 @@ certificate good DNS:localhost,IP:127.0.0.1
 certificate elsewhere DNS:elsewhere.test
 
 start() { # start CERTIFICATE [OPTIONS...]
-    local cert=$1
+    local cert=$1 data=${data:-data}
     shift
     : >server.log
-    "$bin/tcli-server" serve --data data --cert "$cert.pem" --key "$cert.key" --listen 127.0.0.1 \
+    "$bin/tcli-server" serve --data "$data" --cert "$cert.pem" --key "$cert.key" --listen 127.0.0.1 \
         --port 0 "$@" >server.log 2>&1 &
     server=$!
     eventually has "Listening on port" server.log || { cat server.log; exit 1; }
@@ -389,6 +389,52 @@ check "neither creates the directory" absent mistyped
 check "impossible ports are refused" bash -c "'$bin/tcli' localhost 65537 2>/dev/null; [ \$? = 2 ]"
 (umask 0777 && "$bin/tcli-server" user add erin --data strict >/dev/null 2>&1)
 check "a strict umask leaves a usable directory" "$bin/tcli-server" user list --data strict
+
+# A lost user database. A new one would forget who was revoked, and a new user would inherit
+# the files of an old one with the same name.
+
+add() { "$bin/tcli-server" user add "$1" --data "$2" >"$1.token" 2>log; }
+serve_fails() { # serve_fails DATA_DIR
+    timeout 10 "$bin/tcli-server" serve --data "$1" --cert good.pem --key good.key \
+        --listen 127.0.0.1 --port 0 >log 2>&1
+    [ $? = 1 ]
+}
+unchanged() { [ "$(find "$1" -printf '%p %s %T@\n' | sort)" = "$2" ]; }
+refuses_new_users() { # refuses_new_users DESCRIPTION DATA_DIR
+    local before
+    before=$(find "$2" -printf '%p %s %T@\n' | sort)
+    check "$1: the server does not start" serve_fails "$2"
+    check "$1: the server says why" has "was in use before" log
+    check "$1: no user can be added" bash -c "! '$bin/tcli-server' user add bob --data '$2' >/dev/null 2>&1"
+    check "$1: nothing changes" unchanged "$2" "$before"
+}
+cp -a data lost
+rm lost/auth.db
+refuses_new_users "a missing user database" lost
+: >lost/auth.db
+refuses_new_users "an empty user database" lost
+check "an empty user database: no users are listed" \
+    bash -c "! '$bin/tcli-server' user list --data lost >/dev/null 2>&1"
+echo >lost/auth.db # SQLite takes this for an empty database too.
+refuses_new_users "a blank user database" lost
+cp -a data/auth.db lost/
+check "a restored user database works again" \
+    bash -c "'$bin/tcli-server' user list --data lost | grep -qP '^bob\trevoked$'"
+rm lost/auth.db lost/store/store.db
+refuses_new_users "both databases missing" lost
+
+mkdir log_only
+echo 'not merged into auth.db yet' >log_only/auth.db-wal
+refuses_new_users "a user database lost before the first upload" log_only
+
+mkdir -p first/store
+: >first/auth.db
+check "an interrupted first start can be repeated" add frank first
+mkdir -p mounted/store/lost+found
+check "an empty store directory is no lost installation" add frank mounted
+data=fresh start good
+check "a server can start before the first user" add frank fresh
+stop
 
 echo "$failures failed"
 [ "$failures" = 0 ]

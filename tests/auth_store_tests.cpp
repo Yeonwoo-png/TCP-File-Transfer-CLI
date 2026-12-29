@@ -365,6 +365,40 @@ void threads_and_processes_share_it() {
     CHECK(users(store).size() == 4 * batch + 4 + 1);
 }
 
+void a_lost_database_is_not_replaced() {
+    const auto refuses = [](const fs::path& file) {
+        try {
+            const AuthStore store(file, {}, IfMissing::must_exist);
+            return false;
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+    };
+    const Directory directory;
+    CHECK(refuses(directory.file()));
+    CHECK(!fs::exists(directory.file()));
+    for (const auto* content : {"", "\n"}) { // SQLite takes both for a new database.
+        std::ofstream(directory.file()) << content;
+        CHECK(refuses(directory.file()));
+        CHECK(fs::file_size(directory.file()) == std::string_view(content).size());
+    }
+    fs::remove(directory.file());
+    sqlite3* database = nullptr;
+    CHECK(sqlite3_open(directory.file().c_str(), &database) == SQLITE_OK);
+    CHECK(sqlite3_exec(database, "VACUUM", nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(database);
+    CHECK(refuses(directory.file()));
+
+    fs::remove(directory.file());
+    std::string token;
+    {
+        AuthStore created(directory.file());
+        token = add(created, "alice");
+    }
+    AuthStore existing(directory.file(), {}, IfMissing::must_exist);
+    CHECK(user_of(existing, token) == "alice");
+}
+
 // Many processes creating the same file at once must all succeed.
 void creation_can_race() {
     for (int round = 0; round < 10; ++round) {
@@ -398,6 +432,7 @@ int main(int argc, char** argv) {
         TEST(unusable_files_are_refused),
         TEST(other_databases_are_left_alone),
         TEST(newer_formats_are_refused),
+        TEST(a_lost_database_is_not_replaced),
         TEST(database_errors_deny),
         TEST(threads_and_processes_share_it),
         TEST(creation_can_race),

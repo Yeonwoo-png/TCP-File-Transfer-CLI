@@ -130,8 +130,18 @@ void create_private(const std::filesystem::path& file) {
 
 constexpr int format = 1;
 
-void prepare_tables(sqlite3* database) {
+[[noreturn]] void refuse_to_create(const std::filesystem::path& file) {
+    throw std::runtime_error("user database: " + file.string() +
+                             " is missing or empty, but was in use before. Restore it as "
+                             "docs/USAGE.md describes. A new one would let new users inherit the "
+                             "files of old ones");
+}
+
+void prepare_tables(sqlite3* database, const std::filesystem::path& file, IfMissing if_missing) {
     if (query_integer(database, "PRAGMA user_version") == 0) {
+        if (if_missing == IfMissing::must_exist) {
+            refuse_to_create(file);
+        }
         execute(database, "BEGIN IMMEDIATE");
         // Another process may have finished this while we waited for the lock.
         if (query_integer(database, "PRAGMA user_version") == 0) {
@@ -194,8 +204,13 @@ void AuthStore::Close::operator()(sqlite3* database) const {
     sqlite3_close(database);
 }
 
-AuthStore::AuthStore(const std::filesystem::path& file, Log log) : log_(std::move(log)) {
-    create_private(file);
+AuthStore::AuthStore(const std::filesystem::path& file, Log log, IfMissing if_missing)
+    : log_(std::move(log)) {
+    if (if_missing == IfMissing::create) {
+        create_private(file);
+    } else if (!std::filesystem::exists(file) || std::filesystem::file_size(file) == 0) {
+        refuse_to_create(file); // Opening an empty file would delete the log of the lost one.
+    }
     sqlite3* database = nullptr;
     // The mutex already keeps threads apart.
     const int status = sqlite3_open_v2(file.c_str(), &database,
@@ -208,7 +223,7 @@ AuthStore::AuthStore(const std::filesystem::path& file, Log log) : log_(std::mov
                           SQLITE_OK);
     // Sync the log at every commit. In this mode some builds of SQLite do not by default.
     execute(database, "PRAGMA synchronous = FULL");
-    prepare_tables(database);
+    prepare_tables(database, file, if_missing);
     use_write_ahead_log(database);
 
     // Only now is this known to be our file.

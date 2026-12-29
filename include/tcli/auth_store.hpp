@@ -30,14 +30,19 @@ struct User {
     bool operator==(const User&) const = default;
 };
 
+// must_exist is for a caller who knows that there were users. A new database would forget who
+// was revoked, and a new user would inherit the files of an old one with the same name.
+enum class IfMissing { create, must_exist };
+
 // Users and the hashes of their tokens, in one SQLite file. Safe to use from several threads
 // and while other processes change the same file. A change is on disk before it returns.
 class AuthStore final : public Identities {
 public:
-    // Creates the file, readable only by its owner, if it is missing. Throws
-    // std::runtime_error if it cannot be used.
+    // A new file is readable only by its owner. One without tables counts as missing. Throws
+    // std::runtime_error if the file cannot be used.
     // The log is told when a database error denies access.
-    explicit AuthStore(const std::filesystem::path& file, Log log = {});
+    explicit AuthStore(const std::filesystem::path& file, Log log = {},
+                       IfMissing if_missing = IfMissing::create);
 
     // Returns the user's token. This is the only time it can be seen.
     [[nodiscard]] std::variant<std::string, AuthError> add_user(std::string_view name);

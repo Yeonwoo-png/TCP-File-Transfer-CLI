@@ -42,7 +42,14 @@ tcli> quit
 - Failures of the disk or a database are written to standard error, one line each with the time in UTC. Lines name internal object IDs, never tokens, file names or contents. Refused requests and lost connections are not logged. About 60 lines a minute are written at most, and a later line says how many were left out. The server never waits for the reader of standard error, but at exit it drops lines that are not read within a second.
 - Uploads are refused with `NO_SPACE` when they would leave less than 16 MiB free on the disk. The databases need that space, also to revoke a user.
 - Ctrl-C or SIGTERM stops accepting, drops incomplete transfers and finishes uploads that arrived completely. A second signal ends the process at once, which is safe for stored files.
-- To back up, stop the server and copy the whole directory. `store.db` and its `-wal` file belong together. The server refuses to start if the database is missing while its files exist.
+
+### Backup and recovery
+
+- **Back up** by stopping the server and copying the whole directory. `auth.db` and `store.db` each belong together with their `-wal` file, which exists while the server runs and after a crash.
+- **Restore** the whole directory into an empty place. SQLite would apply a leftover `-wal` file to an older database and damage it. Everything after the backup is lost, so repeat its revocations and token replacements.
+- **A lost database.** The server does not start if `auth.db` is missing while the directory was in use, or `store.db` while files exist. Without `auth.db` the `user` commands fail too, because a new database would forget who was revoked, and a new user would get the files of an old one with the same name.
+- **No backup of `auth.db`.** Move everything out of the data directory and start again. Do not put the old `store/` back.
+- **Never leave out `auth.db-wal`.** It can hold the latest changes. Without it a revoked user or a replaced token may work again, and a user may be missing from `user list`, so that somebody else can be given the name and its files. The server cannot reliably detect this. If it may have happened and you have no backup, repeat the revocations and token replacements, and do not add a name that may have been used before.
 
 ## Users and tokens
 

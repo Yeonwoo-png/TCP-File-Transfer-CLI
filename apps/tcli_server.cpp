@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include <fcntl.h>
@@ -144,6 +145,17 @@ void create_data_directory(const fs::path& data) {
                             "cannot synchronize the parent of " + data.string());
 }
 
+// Creates the user database only for a new installation.
+AuthStore open_users(const fs::path& data, Log log = {}) {
+    // The user database is on disk before anything else here is created, so any of these proves
+    // that there was one. Look before opening it: another process may be creating it all right
+    // now.
+    const bool used = fs::exists(data / "auth.db-wal") || fs::exists(data / "store/store.db") ||
+                      fs::exists(data / "store/objects");
+    return AuthStore(data / "auth.db", std::move(log),
+                     used ? IfMissing::must_exist : IfMissing::create);
+}
+
 FileDescriptor listen_on(const std::string& address, const std::string& port) {
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
@@ -245,7 +257,7 @@ int serve(Arguments& arguments) {
     create_data_directory(data);
     FailureLog failures(STDERR_FILENO);
     const Log log = [&failures](std::string_view line) { failures.write(line); };
-    AuthStore users(data / "auth.db", log);
+    AuthStore users = open_users(data, log);
     Store store(data / "store", {.after_step = {}, .log = log});
     auto listener = listen_on(address, port);
     const int bound = port_of(listener);
@@ -348,7 +360,7 @@ int manage_users(Arguments& arguments) {
         throw std::runtime_error("there is no user database in " + data.string());
     }
 
-    AuthStore users(data / "auth.db");
+    AuthStore users = open_users(data);
     if (listing) {
         list_users(users);
     } else {
