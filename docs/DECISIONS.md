@@ -1,6 +1,6 @@
 # TCP Transfer CLI — decision log
 
-Decisions 001–018 remain in force. On 17 December 2026 the owner approved [P1](PROTOCOL.md) and [P2–P3](ARCHITECTURE.md) with two clarifications. Decision 007 takes precedence over STORE_FAILED on any digest mismatch. Under decision 003, every pending write must complete successfully before final verification and publication. On 21 December 2026 the owner approved decision 018, which changes the codec interface and the ERROR code for a field of the wrong JSON type. Frame bytes are unchanged.
+Decisions 001–018 remain in force. On 17 December 2026 the owner approved [P1](PROTOCOL.md) and [P2–P3](ARCHITECTURE.md) with two clarifications. Decision 007 takes precedence over STORE_FAILED on any digest mismatch. Under decision 003, every pending write must complete successfully before final verification and publication. On 21 December 2026 the owner approved decision 018, which changes the codec interface and the ERROR code for a field of the wrong JSON type. Frame bytes are unchanged. Decision 019 is deferred and changes nothing yet.
 
 ## 001 · Create-only uploads in the first milestone
 
@@ -299,3 +299,17 @@ Both sides track the exchanges with one `Conversation` table, keyed by phase and
 - A request other than AUTH before authentication closes the connection.
 - A malformed AUTH receives ERROR and then the server closes, as for failed authentication.
 - The conversation checks that upload SUCCESS carries a revision ID. The client keeps the revision ID from READY and compares it with the one in SUCCESS. A mismatch closes the connection and reports the publication outcome as unknown, as in decision 004. The client never retries the upload automatically. T3 implements this comparison in the client.
+
+## 019 · Checkpoint the user database after each change
+
+**Deferred · 29 December 2026**
+
+While the server runs, a new user, token or revocation may exist only in `auth.db-wal`. If that file is lost after a crash, or left out of a backup, `auth.db` alone is a valid older database. Nothing in it shows that later changes existed, so a revoked user or a replaced token can work again.
+
+The proposal is to move the log into `auth.db` with a checkpoint after every change made by a `user` command. The owner deferred it. The current behaviour and its limits stay as [USAGE.md](USAGE.md#backup-and-recovery) describes them.
+
+**Reasoning.** SQLite itself recovers the log after a crash, so only losing or omitting the file causes the problem. The documented backup procedure avoids that.
+
+**Tradeoff.** A checkpoint cannot finish while a lookup still reads the older state, so a command would have to retry and to report a change that is made but not yet checkpointed. With a rollback journal instead of a log, every confirmed change would be in `auth.db` itself, but lookups and changes would block each other. A change counter kept elsewhere would also detect an older `auth.db`, but adds state that must stay consistent across two files.
+
+**Reconsider** if the server has to survive the loss of single files, or if backups are taken while it runs.
