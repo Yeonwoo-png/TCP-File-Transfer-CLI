@@ -13,6 +13,7 @@
 #include <deque>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -231,7 +232,9 @@ struct Server::Loop {
     std::unordered_map<std::string, std::size_t> connections_from; // By address, never zero.
     std::unordered_map<std::uint64_t, std::unique_ptr<Operation>> operations;
     std::deque<std::uint64_t> deferred;  // Operations whose job was refused, oldest first.
-    std::vector<std::uint64_t> runnable; // Connections that used up their turn.
+    // Connections that used up their turn. A set, because epoll can also report one of them and
+    // so end another turn before this one is taken.
+    std::set<std::uint64_t> runnable;
     std::vector<std::byte> scratch;      // Control input. V1 never leaves any of it over.
 
     bool stopping = false;

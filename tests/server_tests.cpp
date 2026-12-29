@@ -5,6 +5,7 @@
 
 #include <tcli/sha256.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -1280,6 +1281,73 @@ void input_that_epoll_cannot_see_is_read() {
     CHECK(visible(server).size() == 2);
 }
 
+void a_busy_client_leaves_time_for_others() {
+    constexpr std::uint64_t many_reads = 1'000'000;
+    constexpr std::uint64_t few_reads = 2'000; // A turn has 64, and the threads need some time.
+
+    // The first connection gets one byte per read and never runs out of input, because it
+    // leaves the last byte in the socket. The second one notes how far the first has come.
+    struct Reads {
+        std::atomic<bool> endless = false;
+        std::atomic<std::uint64_t> busy = 0;
+        std::atomic<std::uint64_t> seen_by_other = 0;
+        int connections = 0;
+    } reads;
+    class Counting final : public Transport {
+    public:
+        Counting(int socket, Reads& reads)
+            : inner_(socket), reads_(reads), busy_(reads.connections++ == 0) {}
+        int fd() const override { return inner_.fd(); }
+        IoStatus handshake() override { return inner_.handshake(); }
+        IoResult read(std::span<std::byte> buffer) override {
+            if (busy_ && reads_.endless) {
+                if (recv(fd(), buffer.data(), 1, MSG_PEEK) != 1) {
+                    return {IoStatus::want_read, 0}; // The byte is still on its way.
+                }
+                ++reads_.busy;
+                return {IoStatus::ok, 1};
+            }
+            const auto result = inner_.read(buffer);
+            if (!busy_ && result.bytes > 0) {
+                reads_.seen_by_other = reads_.busy.load();
+            }
+            return result;
+        }
+        IoResult write(std::span<const std::byte> bytes) override { return inner_.write(bytes); }
+        bool pending() const override { return false; }
+
+    private:
+        test::PlainTransport inner_;
+        Reads& reads_;
+        bool busy_;
+    };
+    LoopbackOptions options;
+    options.transports = [&](int socket) { return std::make_unique<Counting>(socket, reads); };
+    Loopback server(std::move(options));
+    Raw busy(server, "alice");
+    Raw other(server, "bob");
+    (void)busy.start_upload("a", 1 << 30);
+    reads.endless = true;
+    busy.write("x");
+    while (reads.busy < many_reads) {
+        std::this_thread::sleep_for(1ms);
+    }
+
+    std::vector<std::uint64_t> waits;
+    for (const char byte : frame(List{})) {
+        const auto before = reads.busy.load();
+        reads.seen_by_other = 0;
+        other.write({&byte, 1});
+        while (reads.seen_by_other == 0) {
+            std::this_thread::yield();
+        }
+        waits.push_back(reads.seen_by_other - before);
+    }
+    CHECK(other.expect() == Message{ListResult{}});
+    std::ranges::sort(waits);
+    CHECK(waits[waits.size() / 2] < few_reads);
+}
+
 void an_unfinished_handshake_times_out() {
     class Silent final : public Transport {
     public:
@@ -1369,5 +1437,6 @@ int main() {
     stop_finishes_complete_submissions();
 
     input_that_epoll_cannot_see_is_read();
+    a_busy_client_leaves_time_for_others();
     an_unfinished_handshake_times_out();
 }

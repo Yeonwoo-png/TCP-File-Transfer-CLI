@@ -20,7 +20,7 @@ std::size_t at_most(std::size_t space, std::uint64_t left) {
 void Server::Loop::drive(Connection& connection) {
     for (int steps = 0; !connection.broken; ++steps) {
         if (steps == calls_per_turn) {
-            runnable.push_back(connection.id);
+            runnable.insert(connection.id);
             break;
         }
         // This runs until the transport itself reports no more input, so nothing that
