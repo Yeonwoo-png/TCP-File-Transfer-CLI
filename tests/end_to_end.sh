@@ -278,7 +278,62 @@ echo list | TCLI_TOKEN=$(cat alice.token) "$bin/tcli" --ca ca.pem localhost "$po
 check "a full output is an error" [ $? = 1 ]
 "$bin/tcli-server" user add dave --data data >/dev/full 2>log
 check "a token that cannot be printed is not lost" bash -c '[ $0 = 1 ] && grep -qE "[0-9a-f]{64}" log' $?
+
+# Revocation during a transfer. Pausing the client keeps the upload open meanwhile.
+
+rm commands
+mkfifo commands
+client carol <commands >idle.log 2>&1 &
+exec 4>commands
+echo 'list' >&4
+eventually has sparse.bin idle.log
+(TCLI_TOKEN=$(cat carol.token) exec "$bin/tcli" --ca ca.pem localhost "$port" <<<$'upload zeros admitted\nlist\nlist' >log 2>&1) &
+uploader=$!
+eventually grown
+kill -STOP $uploader
+check "the upload is still open" staging
+"$bin/tcli-server" user revoke carol --data data >/dev/null
+one_left() { [ "$(tcp_connections)" = 1 ]; }
+check "revocation closes only the idle session" eventually one_left
+kill -CONT $uploader
+wait $uploader
+check "an admitted upload finishes after revocation" has "Uploaded admitted" log
+check "the client then reconnects and learns why" has "login: FORBIDDEN" log
+exec 4>&-
+
+# Unknown outcome. A locked database holds publication back until the client gives up.
+
+if command -v sqlite3 >/dev/null; then
+    rm commands
+    mkfifo commands lock
+    (TCLI_TOKEN=$(cat alice.token) exec "$bin/tcli" --ca ca.pem --timeout 2 localhost "$port" <commands >log 2>&1) &
+    asker=$!
+    exec 4>commands
+    echo 'list' >&4
+    eventually has big.bin log
+    sqlite3 data/store/store.db <lock >locked 2>&1 &
+    exec 5>lock
+    printf 'BEGIN IMMEDIATE;\nSELECT "locked";\n' >&5
+    eventually has locked locked
+    echo 'upload other.txt late' >&4
+    check "a missing reply is an unknown outcome" eventually has "Unknown outcome (timeout): late" log
+    printf 'ROLLBACK;\n' >&5
+    exec 5>&-
+    published() { echo list | client alice 2>/dev/null | grep -qP '\tlate$'; }
+    check "the server still publishes it" eventually published
+    printf 'list\nquit\n' >&4
+    exec 4>&-
+    wait $asker
+    check "list confirms it by revision" has "Confirmed: late was published." log
+else
+    echo "SKIPPED: the unknown outcome needs the sqlite3 command"
+fi
 stop
+"$bin/tcli-server" user list --data mistyped >log 2>&1
+check "listing users of a missing directory fails" [ $? = 1 ]
+"$bin/tcli-server" user add dave --data mistyped --unknown x >log 2>&1
+check "an unknown option is a usage error" [ $? = 2 ]
+check "neither creates the directory" absent mistyped
 check "impossible ports are refused" bash -c "'$bin/tcli' localhost 65537 2>/dev/null; [ \$? = 2 ]"
 (umask 0777 && "$bin/tcli-server" user add erin --data strict >/dev/null 2>&1)
 check "a strict umask leaves a usable directory" "$bin/tcli-server" user list --data strict

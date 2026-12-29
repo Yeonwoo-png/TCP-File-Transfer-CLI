@@ -506,6 +506,9 @@ private:
 
     bool failed(std::string_view code) {
         std::cerr << "Failed: " << printable(code) << '\n';
+        if (code == "FORBIDDEN") {
+            client_->disconnect(); // The user was revoked, and the server closes the session.
+        }
         if (!client_->ready()) {
             std::cerr << "The connection is closed. The next command opens a new one.\n";
         }

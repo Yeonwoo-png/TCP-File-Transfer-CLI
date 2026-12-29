@@ -8,6 +8,8 @@ cmake --build build
 ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
+The tests also use `bash` and the `openssl` command. Without the `sqlite3` command, the end-to-end test skips the unknown-outcome checks and says so.
+
 ## Try it on one machine
 
 ```sh

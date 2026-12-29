@@ -4,7 +4,7 @@
 
 Server and clients share the machine, so they compete for the same CPUs. Protocol V1 over TLS 1.3, default limits: 4 workers, 16 transfers, 64 KiB buffers. The store is on the NVMe drive. Client files are in memory, so client disk speed plays no part. Downloads probably come from the page cache.
 
-Every client uploads one file at the same moment, then every client downloads it. Upload time includes the server's synchronization to disk. Meanwhile one more session requests the first LIST page over and over. Median of three runs, each with a new server. The LIST maximum is the worst of the three.
+Every client uploads one file at the same moment, then every client downloads it. Upload time includes the server's synchronization to disk. Meanwhile one more session requests the first LIST page over and over. The listing holds at most 37 files, so these times say nothing about large listings. Median of three runs, each with a new server. The LIST maximum is the worst of the three.
 
 | Clients | MiB each | Upload MiB/s | Download MiB/s | LIST p50 ms | LIST p99 ms | LIST max ms | Server peak MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- |

@@ -15,6 +15,7 @@
 #include <system_error>
 #include <vector>
 
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -116,12 +117,27 @@ Arguments parse(int argc, char** argv) {
 }
 
 // Users are created before the first serve, so either command may create the directory.
-fs::path data_directory(Arguments& arguments) {
-    const fs::path data = arguments.require("--data");
-    if (::mkdir(data.c_str(), 0700) != 0 && errno != EEXIST) {
+void create_data_directory(const fs::path& data) {
+    const bool created = ::mkdir(data.c_str(), 0700) == 0;
+    if (!created && errno != EEXIST) {
         throw std::system_error(errno, std::generic_category(), "cannot create " + data.string());
     }
-    return data;
+    // The new entry has to survive power loss as well. Repeat this for an existing directory,
+    // because an earlier run may have ended before it.
+    const int parent = ::open((data / "..").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    const int error = parent < 0 || ::fsync(parent) != 0 ? errno : 0;
+    if (parent >= 0) {
+        ::close(parent);
+    }
+    // An existing directory may have a parent that we cannot open or that cannot be synchronized.
+    if (error == 0 || (!created && (parent < 0 || error == EINVAL))) {
+        return;
+    }
+    if (created) {
+        ::rmdir(data.c_str()); // Otherwise the next run would take it for a durable one.
+    }
+    throw std::system_error(error, std::generic_category(),
+                            "cannot synchronize the parent of " + data.string());
 }
 
 int listen_on(const std::string& address, const std::string& port) {
@@ -215,10 +231,11 @@ int serve(Arguments& arguments) {
     }
     const auto certificate = arguments.require("--cert");
     const auto key = arguments.require("--key");
-    const auto data = data_directory(arguments);
+    const fs::path data = arguments.require("--data");
     arguments.finish();
 
     const TlsServer tls(certificate, key);
+    create_data_directory(data);
     AuthStore users(data / "auth.db");
     Store store(data / "store");
     const int listener = listen_on(address, port);
@@ -262,8 +279,13 @@ int manage_users(Arguments& arguments) {
     if ((action != "add" && action != "revoke" && action != "list") || words.size() != expected) {
         throw UsageError("user takes add NAME, revoke NAME or list");
     }
-    const auto data = data_directory(arguments);
+    const fs::path data = arguments.require("--data");
     arguments.finish();
+    if (action == "add") {
+        create_data_directory(data);
+    } else if (!fs::exists(data / "auth.db")) {
+        throw std::runtime_error("there is no user database in " + data.string());
+    }
     AuthStore users(data / "auth.db");
 
     if (action == "add") {
