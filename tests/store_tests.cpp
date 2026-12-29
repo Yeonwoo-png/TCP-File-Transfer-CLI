@@ -1053,13 +1053,16 @@ void test_written_bytes_are_no_longer_promised() {
     TempRoot temp;
     Store store(temp.store());
     fake_disk = true;
-    fake_available = 100;
+    constexpr std::uint64_t database_reserve = 16 * 1024 * 1024; // Never given to uploads.
+    fake_available = database_reserve + 100;
     auto first = begin(store, "first", 60);
     CHECK(begin_error(store, "second", 41) == StoreError::no_space);
     CHECK(!first.write(bytes_of(std::string(60, 'x'))));
-    fake_available = 40;
+    fake_available = database_reserve + 40;
     CHECK(begin_error(store, "second", 41) == StoreError::no_space);
     CHECK(!begin_error(store, "second", 40));
+    fake_available = database_reserve - 1;
+    CHECK(begin_error(store, "second", 0) == StoreError::no_space);
     fake_disk = false;
 }
 

@@ -8,7 +8,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
-The tests also use `bash` and the `openssl` command. Without the `sqlite3` command, the end-to-end test skips the unknown-outcome checks and says so.
+To treat compiler warnings as errors, configure with `-DCMAKE_COMPILE_WARNING_AS_ERROR=ON`. The tests also use `bash` and the `openssl` command. Without the `sqlite3` command, the end-to-end test skips the unknown-outcome checks and says so.
 
 ## Try it on one machine
 
@@ -38,6 +38,7 @@ tcli> quit
 - `--data DIR` holds everything: `store/` for files and their metadata, `auth.db` for users. Only the system user who runs the server can read it, so run the `user` commands as that user. One server at a time can use a directory.
 - `--cert` is the certificate chain, the server's own certificate first. `--key` is its unencrypted private key. Both are read at start, so restart to renew them.
 - `tcli-server --help` lists the limits and their defaults. 16 transfers with two 64 KiB buffers each hold at most 2 MiB of file data in memory.
+- Uploads are refused with `NO_SPACE` when they would leave less than 16 MiB free on the disk. The databases need that space, also to revoke a user.
 - Ctrl-C or SIGTERM stops accepting, drops incomplete transfers and finishes uploads that arrived completely. A second signal ends the process at once, which is safe for stored files.
 - To back up, stop the server and copy the whole directory. `store.db` and its `-wal` file belong together. The server refuses to start if the database is missing while its files exist.
 
@@ -59,4 +60,10 @@ tcli> quit
 
 ## Not included
 
-No deletion, overwriting, resuming or shared files. Real power loss, a disk filling up during an upload, and use between two machines have not been tested.
+No deletion, overwriting, resuming or shared files.
+
+**No limits per user or address.** The limits on connections and transfers are shared by everyone. Someone who opens many silent connections can keep others out until the login timeout, and one user can occupy every transfer slot. Restrict who can reach the port, for example with a firewall.
+
+**No log of failures.** The server does not report storage or database errors. The affected client only sees a failed request or a closed connection.
+
+Real power loss and use between two machines have not been tested.

@@ -8,6 +8,8 @@
 #include <thread>
 
 #include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -116,6 +118,9 @@ FileDescriptor connect_to(const std::string& host, const std::string& port,
             error = finish_connecting(socket.get(), limit, cancel_fd);
         }
         if (error == 0) {
+            // Without this, a small upload waits for a delayed acknowledgement.
+            const int on = 1;
+            ::setsockopt(socket.get(), IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
             return socket;
         }
     }

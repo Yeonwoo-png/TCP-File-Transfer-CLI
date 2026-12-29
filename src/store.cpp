@@ -29,6 +29,9 @@ namespace {
 
 constexpr std::size_t id_bytes = 16;
 constexpr std::size_t page_limit = 100;
+// Disk space that uploads may not take, so that a publication can still be recorded and a
+// user on the same disk can still be revoked.
+constexpr std::uint64_t database_reserve = 16 * 1024 * 1024;
 constexpr std::string_view staging_suffix = ".staging";
 constexpr std::string_view schema_version = "1";
 
@@ -459,7 +462,8 @@ std::optional<StoreError> Store::Core::promise_space(const Key& key, std::uint64
         return StoreError::failed;
     }
     const std::uint64_t available = std::uint64_t{disk.f_bavail} * disk.f_frsize;
-    if (promised > available || size > available - promised) {
+    const std::uint64_t taken = database_reserve + promised;
+    if (taken > available || size > available - taken) {
         return StoreError::no_space;
     }
     reservations.at(key).unwritten = size;
