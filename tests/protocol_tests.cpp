@@ -2,11 +2,16 @@
 
 #include <tcli/protocol.hpp>
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <iostream>
 #include <string>
 #include <string_view>
 #include <variant>
+
+#include <time.h>
 
 namespace {
 
@@ -342,6 +347,48 @@ void list_schemas() {
                     R"({"entries":[{"filename":"a","file_size":0,"file_size":1,"revision_id":"r"}]})");
 }
 
+// The least time this thread needed to decode the frame in a few attempts.
+std::chrono::nanoseconds decoding_time(std::string_view frame) {
+    const auto used = [] {
+        timespec time{};
+        CHECK(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time) == 0);
+        return std::chrono::seconds(time.tv_sec) + std::chrono::nanoseconds(time.tv_nsec);
+    };
+    auto least = std::chrono::nanoseconds::max();
+    for (int i = 0; i < 5; ++i) {
+        Decoder decoder;
+        const auto start = used();
+        CHECK(decoder.feed(frame).consumed == frame.size());
+        least = std::min(least, used() - start);
+    }
+    return least;
+}
+
+// The server decodes on the thread that serves everyone, also before a login.
+void no_metadata_is_slow_to_reject() {
+    const auto repeated = [](std::string_view item, std::size_t size) {
+        std::string items;
+        while (items.size() + item.size() < size) {
+            items += item;
+        }
+        return items;
+    };
+    const auto harmless =
+        make_frame(Type::auth, R"({"token":)" + quoted(std::string(60'000, 'a')) + "}");
+    const auto limit = 20 * decoding_time(harmless);
+    const auto numbers_then_objects = repeated("0,", 32'000) + repeated("{},", 32'000);
+    for (const auto& json : {
+             "[" + repeated("{},", 64'000) + "{}]",
+             R"({"entries":[)" + repeated("{},", 64'000) + "{}]}",
+             "[" + numbers_then_objects + "{}]",
+             "[" + repeated("[],", 64'000) + "[]]",
+             "[" + repeated("0,", 64'000) + "0]",
+         }) {
+        expect_rejected(Type::auth, json);
+        CHECK(decoding_time(make_frame(Type::auth, json)) < limit);
+    }
+}
+
 void list_requires_strict_order() {
     const FileInfo a{"a", 1, "r1"};
     const FileInfo b{"b", 2, "r2"};
@@ -370,5 +417,6 @@ int main() {
     control_schemas();
     list_schemas();
     list_requires_strict_order();
+    no_metadata_is_slow_to_reject();
     std::cout << "V1 codec passed\n";
 }

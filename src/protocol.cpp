@@ -255,12 +255,21 @@ std::optional<Json> parse_metadata(std::string_view bytes) {
 
     constexpr std::size_t max_depth = 3;
     constexpr std::size_t max_fields = 3;
+    // The largest message is a full LIST page: itself, its two fields and its entries. The
+    // parser scans an array again after each object in it, so a long one would take quadratic
+    // time.
+    constexpr std::size_t max_values = 3 + page_limit * (1 + max_fields);
     using Event = Json::parse_event_t;
     struct InvalidMetadata {};
     std::array<std::vector<std::string>, max_depth> keys;
+    std::size_t values = 0;
     auto check_structure = [&](int depth, Event event, Json& value) {
         const auto level = static_cast<std::size_t>(depth);
-        if ((event == Event::object_start || event == Event::array_start) && level >= max_depth) {
+        const bool nested = event == Event::object_start || event == Event::array_start;
+        if (nested && level >= max_depth) {
+            throw InvalidMetadata{};
+        }
+        if ((nested || event == Event::value) && ++values > max_values) {
             throw InvalidMetadata{};
         }
         if (event == Event::value && value.is_number() && !value.is_number_unsigned()) {
