@@ -53,6 +53,11 @@ set(tcli_server_sources src/workers.cpp src/server.cpp src/server_session.cpp sr
 add_library(tcli_server ${tcli_server_sources})
 target_link_libraries(tcli_server PUBLIC tcli_store Threads::Threads)
 
+add_executable(tcli apps/tcli.cpp)
+target_link_libraries(tcli PRIVATE tcli_client tcli_tls)
+add_executable(tcli-server apps/tcli_server.cpp)
+target_link_libraries(tcli-server PRIVATE tcli_server tcli_auth tcli_tls)
+
 if(BUILD_TESTING)
     foreach(name protocol_tests conversation_tests)
         add_executable(${name} tests/${name}.cpp)
@@ -103,4 +108,8 @@ if(BUILD_TESTING)
     target_link_libraries(server_tests PRIVATE tcli_test_server SQLite3::SQLite3)
     add_test(NAME server_tests COMMAND server_tests)
     set_tests_properties(server_tests PROPERTIES TIMEOUT 60)
+
+    # The real programs, over TLS. Needs bash and the openssl command.
+    add_test(NAME end_to_end COMMAND ${CMAKE_SOURCE_DIR}/tests/end_to_end.sh ${CMAKE_BINARY_DIR})
+    set_tests_properties(end_to_end PROPERTIES TIMEOUT 120)
 endif()
