@@ -14,6 +14,8 @@ if(NOT nlohmann_json_FOUND)
     FetchContent_MakeAvailable(nlohmann_json)
 endif()
 
+find_package(OpenSSL 3.0 REQUIRED)
+
 add_library(tcli_protocol src/protocol.cpp src/conversation.cpp)
 target_compile_features(tcli_protocol PUBLIC cxx_std_20)
 target_include_directories(tcli_protocol PUBLIC include)
@@ -25,6 +27,14 @@ target_compile_features(tcli_server PUBLIC cxx_std_20)
 target_include_directories(tcli_server PUBLIC include)
 target_link_libraries(tcli_server PUBLIC Threads::Threads)
 
+add_library(tcli_sha256 src/sha256.cpp)
+target_compile_features(tcli_sha256 PUBLIC cxx_std_20)
+target_include_directories(tcli_sha256 PUBLIC include)
+target_link_libraries(tcli_sha256 PRIVATE OpenSSL::Crypto)
+
+add_library(tcli_client src/client.cpp)
+target_link_libraries(tcli_client PUBLIC tcli_protocol PRIVATE tcli_sha256)
+
 if(BUILD_TESTING)
     foreach(name protocol_tests conversation_tests)
         add_executable(${name} tests/${name}.cpp)
@@ -35,4 +45,14 @@ if(BUILD_TESTING)
     add_executable(workers_tests tests/workers_tests.cpp)
     target_link_libraries(workers_tests PRIVATE tcli_server)
     add_test(NAME workers_tests COMMAND workers_tests)
+
+    # Plaintext sockets for loopback tests. Never link this into a deployable binary.
+    add_library(tcli_test_support tests/support/plain_transport.cpp)
+    target_include_directories(tcli_test_support PUBLIC tests/support include)
+    target_compile_features(tcli_test_support PUBLIC cxx_std_20)
+
+    add_executable(client_tests tests/client_tests.cpp)
+    target_link_libraries(client_tests PRIVATE tcli_client tcli_sha256 tcli_test_support Threads::Threads)
+    add_test(NAME client_tests COMMAND client_tests)
+    set_tests_properties(client_tests PROPERTIES TIMEOUT 60)
 endif()
