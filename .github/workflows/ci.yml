@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: GCC Release
+            build_type: Release
+            flags: ""
+          - name: ASan and UBSan
+            build_type: Debug
+            flags: -fsanitize=address,undefined -fno-sanitize-recover=all
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes g++ cmake libssl-dev libsqlite3-dev nlohmann-json3-dev openssl sqlite3
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DCMAKE_CXX_FLAGS="${{ matrix.flags }}" -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --no-tests=error --parallel 4
+      - name: Install
+        run: |
+          cmake --install build --prefix "$RUNNER_TEMP/installed"
+          "$RUNNER_TEMP/installed/bin/tcli" --help
+          "$RUNNER_TEMP/installed/bin/tcli-server" --help

@@ -1,7 +1,8 @@
 # TCP File Transfer CLI
 
-This project targets Linux and C++20. The current build provides the V1 control
-frame codec and upload handshake. The client, server and storage layer are planned.
+This project targets Linux and C++20. It provides `tcli-server`, which stores files
+durably, and `tcli`, the interactive client. They speak protocol V1 over TLS 1.3.
+See [how to run them](docs/USAGE.md).
 
 ## Before editing
 

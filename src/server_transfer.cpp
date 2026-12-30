@@ -1,0 +1,596 @@
+#include "server_loop.hpp"
+
+#include <algorithm>
+#include <new>
+#include <set>
+
+namespace tcli {
+namespace {
+
+// What jobs return. A job that throws returns nothing, and what it owned is already gone.
+struct LoggedIn {
+    std::variant<Identity, LoginError> outcome;
+};
+struct Checked {
+    Access access;
+};
+using Listed = std::variant<ListResult, RequestError, StoreError>;
+template <class T>
+using Admitted = std::variant<T, StoreError>;
+struct Swept {
+    std::vector<Identity> revoked;
+    bool complete = true;
+};
+struct Published {
+    std::optional<StoreError> error;
+};
+
+std::string describe(const std::exception_ptr& error) {
+    try {
+        std::rethrow_exception(error);
+    } catch (const std::exception& cause) {
+        return cause.what();
+    } catch (...) {
+        return "unknown error";
+    }
+}
+
+// The ERROR code for a request the store refused, or none when the server is at fault.
+const char* refusal_code(StoreError error) {
+    switch (error) {
+    case StoreError::already_exists:
+        return "ALREADY_EXISTS";
+    case StoreError::name_busy:
+        return "NAME_BUSY";
+    case StoreError::not_found:
+        return "NOT_FOUND";
+    case StoreError::no_space:
+        return "NO_SPACE";
+    default:
+        return nullptr;
+    }
+}
+
+} // namespace
+
+Server::Loop::Buffer::Buffer(Counters& counters, std::size_t size)
+    : counters_(&counters), bytes_(std::make_unique_for_overwrite<std::byte[]>(size)), size_(size) {
+    const auto now = ++counters.buffers;
+    auto peak = counters.peak_buffers.load();
+    while (peak < now && !counters.peak_buffers.compare_exchange_weak(peak, now)) {}
+}
+
+Server::Loop::Buffer::~Buffer() {
+    if (bytes_) {
+        bytes_.reset();
+        --counters_->buffers;
+    }
+}
+
+void Server::Loop::finish_jobs(Workers& workers) {
+    for (auto& done : workers.take_completions()) {
+        if (done.error) {
+            report(log, "run a job", describe(done.error));
+        }
+        const auto place = operations.find(done.id.operation);
+        // Both IDs have to match, although the server never reuses either.
+        if (place != operations.end() && place->second->id == done.id) {
+            auto& operation = *place->second;
+            operation.has_job = false;
+            (this->*operation.handler)(operation, done);
+            if (auto* const connection = find_connection(done.id.connection)) {
+                drive(*connection);
+            }
+        }
+        done.result = {}; // Frees buffers before the next turn.
+    }
+}
+
+void Server::Loop::submit(Operation& operation, Work work, Operation::Handler handler) {
+    operation.handler = handler;
+    operation.has_job = true;
+    operation.workers->submit(operation.id, operation.user, std::move(work));
+}
+
+// A call that never returns cannot be stopped, and it still owns what it works on. So this
+// only tells the administrator.
+void Server::Loop::report_slow_jobs() {
+    const auto report_pool = [&](Workers& workers, const char* what) {
+        for (auto count = workers.count_overdue(limits.slow_job); count > 0; --count) {
+            report(log, what,
+                   "still running after " +
+                       std::to_string(
+                           std::chrono::ceil<std::chrono::seconds>(limits.slow_job).count()) +
+                       " s");
+        }
+    };
+    report_pool(storage_jobs, "storage job");
+    report_pool(identity_jobs, "user database job");
+    next_job_check = Clock::now() + Clock::duration(limits.slow_job) / 10;
+}
+
+Server::Loop::Operation& Server::Loop::create_operation(std::uint64_t connection_id) {
+    const JobId id{connection_id, next_id++};
+    auto operation = std::make_unique<Operation>();
+    operation->id = id;
+    operation->workers = &identity_jobs;
+    return *operations.emplace(id.operation, std::move(operation)).first->second;
+}
+
+Server::Loop::Operation& Server::Loop::begin_operation(Connection& connection) {
+    auto& operation = create_operation(connection.id);
+    operation.user = connection.identity.user;
+    connection.operation = operation.id.operation;
+    return operation;
+}
+
+// Frees the buffers before the slot. The reference dangles afterwards.
+void Server::Loop::end_operation(Operation& operation) {
+    if (auto* connection = owner_of(operation)) {
+        connection->operation = 0;
+    }
+    const bool held_slot = operation.transfer != nullptr;
+    operations.erase(operation.id.operation);
+    if (held_slot) {
+        --counters.transfers;
+    }
+}
+
+// The client has gone. What it submitted completely is finished, and so is a job that runs.
+void Server::Loop::abandon_operation(Operation& operation) {
+    auto* const transfer = operation.transfer.get();
+    if (transfer && (transfer->complete || transfer->releasing)) {
+        return;
+    }
+    std::optional<Work> cancelled;
+    if (operation.has_job) {
+        cancelled = operation.workers->cancel(operation.id);
+        if (!cancelled) {
+            return; // Its handler finds the connection gone.
+        }
+        operation.has_job = false;
+    }
+    if (transfer) {
+        release(operation, std::move(cancelled));
+    } else {
+        end_operation(operation);
+    }
+}
+
+Server::Loop::Operation* Server::Loop::operation_of(const Connection& connection) const {
+    const auto place = operations.find(connection.operation);
+    return place == operations.end() ? nullptr : place->second.get();
+}
+
+// Null when the client has gone, or its connection no longer waits for this operation.
+Server::Loop::Connection* Server::Loop::owner_of(const Operation& operation) {
+    auto* const connection = find_connection(operation.id.connection);
+    return connection && connection->operation == operation.id.operation ? connection : nullptr;
+}
+
+// An identity job first checks the user of every request, before the reply says anything else
+// and before the request takes a slot or a storage worker. While the answer is unknown, no work
+// starts and the connection closes without a reply, because FORBIDDEN would claim that the user
+// was revoked.
+
+void Server::Loop::log_in(Connection& connection, std::string token) {
+    auto job = [&users = identities, token = std::move(token)] {
+        return LoggedIn{users.authenticate(token)};
+    };
+    submit(begin_operation(connection), std::move(job), &Loop::on_login_done);
+}
+
+void Server::Loop::on_login_done(Operation& operation, Completion& done) {
+    auto* const connection = owner_of(operation);
+    end_operation(operation);
+    if (!connection) {
+        return;
+    }
+    auto* const result = done.result.get_if<LoggedIn>();
+    if (!result || result->outcome == std::variant<Identity, LoginError>(LoginError::unknown)) {
+        connection->broken = true;
+    } else if (auto* identity = std::get_if<Identity>(&result->outcome); !identity) {
+        forbid(*connection);
+    } else {
+        connection->identity = std::move(*identity);
+        connection->logged_in = true;
+        reply(*connection, Success{});
+    }
+}
+
+void Server::Loop::check(Connection& connection, Request request) {
+    auto& operation = begin_operation(connection);
+    operation.request = std::move(request);
+    auto job = [&users = identities, identity = connection.identity] {
+        return Checked{users.access(identity)};
+    };
+    submit(operation, std::move(job), &Loop::on_checked);
+}
+
+void Server::Loop::on_checked(Operation& operation, Completion& done) {
+    auto* const connection = owner_of(operation);
+    const auto* const result = done.result.get_if<Checked>();
+    if (connection && result && result->access == Access::allowed) {
+        operation.workers = &storage_jobs;
+        std::visit([&](auto& request) { start(operation, *connection, request); },
+                   operation.request);
+        return;
+    }
+    end_operation(operation);
+    if (!connection) {
+        return;
+    }
+    if (result && result->access == Access::revoked) {
+        forbid(*connection);
+    } else {
+        connection->broken = true;
+    }
+}
+
+void Server::Loop::start(Operation& operation, Connection& connection, Refusal& refusal) {
+    const ErrorReply error{std::move(refusal.code)};
+    end_operation(operation);
+    reply(connection, error);
+}
+
+void Server::Loop::start(Operation& operation, Connection&, List& request) {
+    auto job = [&files = store, user = operation.user, request = std::move(request)] {
+        return files.list(user, request);
+    };
+    submit(operation, std::move(job), &Loop::on_list_done);
+}
+
+void Server::Loop::on_list_done(Operation& operation, Completion& done) {
+    auto* const connection = owner_of(operation);
+    end_operation(operation);
+    if (!connection) {
+        return;
+    }
+    auto* const result = done.result.get_if<Listed>();
+    if (!result) {
+        connection->broken = true;
+    } else if (auto* page = std::get_if<ListResult>(result)) {
+        reply(*connection, std::move(*page));
+    } else if (const auto* error = std::get_if<RequestError>(result)) {
+        reply(*connection, ErrorReply{std::string(wire_code(*error))});
+    } else {
+        connection->broken = true; // V1 has no code for a store that cannot be read.
+    }
+}
+
+// Look for sessions and transfers of revoked users and replaced tokens.
+void Server::Loop::sweep() {
+    std::set<Identity> sessions;
+    for (const auto& [id, connection] : connections) {
+        if (connection->logged_in) {
+            sessions.insert(connection->identity);
+        }
+    }
+    const auto now = Clock::now();
+    next_sweep = now + limits.revocation_sweep;
+    if (sessions.empty()) {
+        unanswered_since.reset();
+        return;
+    }
+    sweeping = true;
+    unanswered_since = unanswered_since.value_or(now);
+    auto job = [&authority = identities, sessions = std::move(sessions)] {
+        Swept result;
+        for (const auto& identity : sessions) {
+            const auto access = authority.access(identity);
+            if (access == Access::revoked) {
+                result.revoked.push_back(identity);
+            } else if (access == Access::unknown) {
+                // The others would wait for the same broken or locked database.
+                result.complete = false;
+                break;
+            }
+        }
+        return result;
+    };
+    submit(create_operation(0), std::move(job), &Loop::on_sweep_done);
+}
+
+void Server::Loop::on_sweep_done(Operation& operation, Completion& done) {
+    end_operation(operation);
+    sweeping = false;
+    next_sweep = Clock::now() + limits.revocation_sweep;
+    const auto* const result = done.result.get_if<Swept>();
+    if (!result) {
+        return;
+    }
+    if (result->complete) {
+        unanswered_since.reset();
+    }
+    if (const auto ended = end_sessions(&result->revoked); ended.transfers > 0) {
+        report(log, "revocation", "stopped transfers: " + std::to_string(ended.transfers));
+    }
+}
+
+// Ends the sessions of these identities, or all.
+Server::Loop::Ended Server::Loop::end_sessions(const std::vector<Identity>* revoked) {
+    std::vector<std::uint64_t> ids;
+    for (const auto& [id, connection] : connections) {
+        if (connection->logged_in &&
+            (!revoked || std::ranges::find(*revoked, connection->identity) != revoked->end())) {
+            ids.push_back(id);
+        }
+    }
+    Ended ended;
+    const auto cut_before = cut_transfers;
+    for (const auto id : ids) {
+        auto* const connection = find_connection(id);
+        if (!connection) {
+            continue;
+        }
+        retire(*connection); // Can still complete a transfer.
+        ended.sessions += find_connection(id) ? 0u : 1u;
+    }
+    ended.transfers = cut_transfers - cut_before;
+    return ended;
+}
+
+// A revocation may have gone unseen for too long.
+void Server::Loop::end_unanswered_sessions() {
+    // The next check starts a new period, for sessions that begin after it.
+    unanswered_since.reset();
+    if (const auto ended = end_sessions(nullptr); ended.sessions > 0) {
+        report(log, "revocation",
+               "users could not be checked, closed sessions: " + std::to_string(ended.sessions) +
+                   ", stopped transfers: " + std::to_string(ended.transfers));
+    }
+}
+
+std::size_t Server::Loop::transfers_of(const std::string& user) const {
+    return static_cast<std::size_t>(std::ranges::count_if(operations, [&](const auto& entry) {
+        return entry.second->transfer && entry.second->user == user;
+    }));
+}
+
+// The slot of a transfer, or an answer that there is none.
+bool Server::Loop::take_slot(Operation& operation, Connection& connection) {
+    if (counters.transfers == limits.transfers ||
+        transfers_of(operation.user) >= limits.transfers_per_user) {
+        Refusal busy{"SERVER_BUSY"};
+        start(operation, connection, busy);
+        return false;
+    }
+    operation.transfer = std::make_unique<Transfer>();
+    ++counters.transfers;
+    return true;
+}
+
+void Server::Loop::start(Operation& operation, Connection& connection, Upload& request) {
+    if (take_slot(operation, connection)) {
+        auto job = [&files = store, user = operation.user, request = std::move(request)] {
+            return files.begin_upload(user, request);
+        };
+        submit(operation, std::move(job), &Loop::on_upload_admitted);
+    }
+}
+
+void Server::Loop::start(Operation& operation, Connection& connection, Download& request) {
+    if (take_slot(operation, connection)) {
+        auto job = [&files = store, user = operation.user, request = std::move(request)] {
+            return files.open(user, request.filename);
+        };
+        submit(operation, std::move(job), &Loop::on_download_admitted);
+    }
+}
+
+// Take over what the job opened. Null when there is nothing left to offer to a client.
+template <class T>
+Server::Loop::Connection* Server::Loop::settle_admission(Operation& operation, Completion& done,
+                                                         std::optional<T>& resource) {
+    auto* const result = done.result.get_if<Admitted<T>>();
+    if (auto* const opened = result ? std::get_if<T>(result) : nullptr) {
+        resource.emplace(std::move(*opened));
+    }
+    auto* const connection = owner_of(operation);
+    if (resource && connection) {
+        return connection;
+    }
+    if (!connection) {
+        release(operation);
+        return nullptr;
+    }
+    end_operation(operation);
+    if (const auto* code = result ? refusal_code(std::get<StoreError>(*result)) : nullptr) {
+        reply(*connection, ErrorReply{code});
+    } else {
+        connection->broken = true;
+    }
+    return nullptr;
+}
+
+void Server::Loop::on_upload_admitted(Operation& operation, Completion& done) {
+    auto& transfer = *operation.transfer;
+    if (auto* connection = settle_admission(operation, done, transfer.staged)) {
+        transfer.revision_id = transfer.staged->revision_id();
+        offer(operation, *connection, Ready{transfer.revision_id});
+    }
+}
+
+void Server::Loop::on_download_admitted(Operation& operation, Completion& done) {
+    auto& transfer = *operation.transfer;
+    if (auto* connection = settle_admission(operation, done, transfer.object)) {
+        transfer.digest = transfer.object->digest();
+        transfer.unread = transfer.object->info().file_size;
+        offer(operation, *connection, transfer.object->info());
+    }
+}
+
+// Allocate the buffers, then let the client begin.
+void Server::Loop::offer(Operation& operation, Connection& connection, const Message& message) {
+    auto& transfer = *operation.transfer;
+    connection.transferred = 0;
+    try {
+        transfer.spare.reserve(2);
+        transfer.spare.emplace_back(counters, limits.buffer_size);
+        transfer.spare.emplace_back(counters, limits.buffer_size);
+        reply(connection, message);
+    } catch (const std::bad_alloc&) {
+        transfer.farewell = ErrorReply{"SERVER_BUSY"};
+        release(operation);
+    }
+}
+
+// The socket side calls store_next and read_ahead as it fills and drains buffers, and so does
+// every finished job.
+
+void Server::Loop::store_next(Operation& operation) {
+    auto& transfer = *operation.transfer;
+    if (operation.has_job) {
+        return;
+    }
+    if (!transfer.full.empty()) {
+        Written owned{std::move(*transfer.staged), std::move(transfer.full.front()), std::nullopt};
+        transfer.staged.reset();
+        transfer.full.pop_front();
+        auto job = [owned = std::move(owned)]() mutable {
+            owned.error = owned.staged.write(owned.buffer.content());
+            return std::move(owned);
+        };
+        submit(operation, std::move(job), &Loop::on_write_done);
+    } else if (transfer.complete) {
+        auto job = [staged = std::move(*transfer.staged), digest = transfer.digest]() mutable {
+            return Published{staged.publish(digest)};
+        };
+        transfer.staged.reset();
+        submit(operation, std::move(job), &Loop::on_publish_done);
+    }
+}
+
+void Server::Loop::on_write_done(Operation& operation, Completion& done) {
+    auto& transfer = *operation.transfer;
+    auto* const result = done.result.get_if<Written>();
+    if (result) {
+        transfer.staged.emplace(std::move(result->staged));
+        result->buffer.clear();
+        transfer.spare.push_back(std::move(result->buffer));
+    }
+    auto* const connection = owner_of(operation);
+    // After a complete submission even a failed write goes on to the digest check, because
+    // a mismatch must close the session while a sound upload may be answered.
+    if (!result || (!transfer.complete && (result->error || !connection))) {
+        fail_transfer(operation);
+        return;
+    }
+    store_next(operation);
+}
+
+void Server::Loop::on_publish_done(Operation& operation, Completion& done) {
+    const auto revision_id = std::move(operation.transfer->revision_id);
+    auto* const connection = owner_of(operation);
+    end_operation(operation);
+    if (!connection) {
+        return;
+    }
+    const auto* const result = done.result.get_if<Published>();
+    if (!result || result->error == StoreError::digest_mismatch ||
+        result->error == StoreError::uncertain) {
+        connection->broken = true;
+    } else if (result->error) {
+        reply(*connection, ErrorReply{"STORE_FAILED"});
+    } else {
+        reply(*connection, Success{revision_id});
+    }
+}
+
+void Server::Loop::read_ahead(Operation& operation) {
+    auto& transfer = *operation.transfer;
+    if (operation.has_job || transfer.unread == 0 || transfer.spare.empty()) {
+        return;
+    }
+    const auto wanted = std::min<std::uint64_t>(transfer.unread, limits.buffer_size);
+    transfer.unread -= wanted;
+    ReadBack owned{std::exchange(transfer.object, std::nullopt), std::move(transfer.spare.back()),
+                   false};
+    transfer.spare.pop_back();
+    auto job = [owned = std::move(owned), wanted, last = transfer.unread == 0]() mutable {
+        auto space = owned.buffer.space().first(static_cast<std::size_t>(wanted));
+        while (!space.empty()) {
+            const auto count = owned.object->read(space);
+            if (!count || *count == 0) {
+                break;
+            }
+            owned.buffer.fill(*count);
+            space = space.subspan(*count);
+        }
+        owned.ok = space.empty();
+        if (last) {
+            owned.object.reset(); // Closed here, so that the loop has nothing left to release.
+        }
+        return std::move(owned);
+    };
+    submit(operation, std::move(job), &Loop::on_read_done);
+}
+
+void Server::Loop::on_read_done(Operation& operation, Completion& done) {
+    auto& transfer = *operation.transfer;
+    auto* const result = done.result.get_if<ReadBack>();
+    if (result && result->object) {
+        transfer.object.emplace(std::move(*result->object));
+    }
+    auto* const connection = owner_of(operation);
+    if (!result || !result->ok || !connection) {
+        fail_transfer(operation);
+        return;
+    }
+    transfer.full.push_back(std::move(result->buffer));
+    read_ahead(operation);
+}
+
+void Server::Loop::fail_transfer(Operation& operation) {
+    operation.transfer->complete = false;
+    if (auto* connection = owner_of(operation)) {
+        connection->broken = true; // Closing it releases the operation.
+    } else {
+        release(operation);
+    }
+}
+
+// Give back everything a transfer holds while none of its jobs is running. Destroying a
+// staged upload or a stored object can block, so that is a job too. A cancelled job holds
+// what it had taken from the transfer. It is destroyed there without having run.
+void Server::Loop::release(Operation& operation, std::optional<Work> cancelled) {
+    struct Discard {
+        std::optional<StagedUpload> staged;
+        std::optional<StoredObject> object;
+        std::optional<Work> cancelled;
+        void operator()() const {}
+    };
+    auto& transfer = *operation.transfer;
+    transfer.releasing = true;
+    transfer.active.reset();
+    transfer.full.clear();
+    transfer.spare.clear();
+    Discard discard{std::exchange(transfer.staged, std::nullopt),
+                    std::exchange(transfer.object, std::nullopt), std::move(cancelled)};
+    if (discard.staged || discard.object || discard.cancelled) {
+        submit(operation, std::move(discard), &Loop::on_release_done);
+    } else {
+        finish_release(operation);
+    }
+}
+
+void Server::Loop::on_release_done(Operation& operation, Completion&) {
+    finish_release(operation);
+}
+
+// Return the slot, then queue whatever the client was promised after it.
+void Server::Loop::finish_release(Operation& operation) {
+    auto* const connection = owner_of(operation);
+    const auto farewell = std::move(operation.transfer->farewell);
+    end_operation(operation);
+    if (!connection || !farewell) {
+        return;
+    }
+    if (const auto* digest = std::get_if<Digest>(&*farewell)) {
+        connection->output.assign(reinterpret_cast<const char*>(digest->data()), digest->size());
+    } else {
+        reply(*connection, std::get<Message>(*farewell));
+    }
+}
+
+} // namespace tcli

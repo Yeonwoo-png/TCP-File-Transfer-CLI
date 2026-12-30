@@ -11,7 +11,7 @@ enum class Role { client, server };
 // Where one connection stands in the V1 exchanges. Client and server run the same
 // table, each recording the frames it sends and receives and the body bytes it moves.
 enum class Phase {
-    unauthenticated,        // Only AUTH may start. A loopback harness can start at idle.
+    unauthenticated,        // Only AUTH may start.
     authenticating,         // SUCCESS opens the session. ERROR closes it.
     rejecting_auth,         // The server rejected a malformed AUTH. It owes ERROR, then closes.
     idle,                   // Ready for one request.
@@ -33,7 +33,7 @@ class Conversation {
 public:
     explicit Conversation(Role role) : Conversation(role, Phase::unauthenticated) {}
 
-    // For a loopback harness that injects an identity outside the wire exchange.
+    // For tests of what follows the login.
     [[nodiscard]] static Conversation authenticated(Role role) { return {role, Phase::idle}; }
 
     [[nodiscard]] Phase phase() const { return phase_; }
