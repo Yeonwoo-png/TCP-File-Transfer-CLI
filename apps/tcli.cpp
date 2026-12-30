@@ -505,6 +505,10 @@ int run_commands(Session& session, LineReader& input, bool interactive) {
             return 1;
         }
         if (read == LineReader::Status::end) {
+            // Ctrl-C also ends the program that writes the commands, whose end can be seen first.
+            if (!interactive && take_interrupt()) {
+                return 128 + (quit_signal != 0 ? quit_signal : SIGINT);
+            }
             return status;
         }
         const auto next = execute(session, line);

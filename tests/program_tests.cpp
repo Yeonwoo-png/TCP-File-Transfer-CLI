@@ -144,10 +144,12 @@ private:
 };
 
 std::string client_program;
+std::string interrupted_program; // The client with tests/support/interrupt_at_end.cpp.
 
 struct Setup {
     int closed = -1;     // A standard descriptor that the client starts without.
     fs::path input = {}; // Read instead of the commands.
+    std::string program = client_program;
 };
 
 // A running client that reads the given commands. Its two outputs share one file.
@@ -169,14 +171,14 @@ public:
         if (setup.closed >= 0) {
             CHECK(posix_spawn_file_actions_addclose(&files, setup.closed) == 0);
         }
-        std::vector<std::string> arguments = {client_program, "--ca", server.authority(),
+        std::vector<std::string> arguments = {setup.program, "--ca", server.authority(),
                                               "127.0.0.1", server.port()};
         std::vector<char*> raw;
         for (auto& argument : arguments) {
             raw.push_back(argument.data());
         }
         raw.push_back(nullptr);
-        CHECK(posix_spawn(&id_, client_program.c_str(), &files, nullptr, raw.data(), environ) == 0);
+        CHECK(posix_spawn(&id_, raw[0], &files, nullptr, raw.data(), environ) == 0);
         posix_spawn_file_actions_destroy(&files);
     }
     Program(const Program&) = delete;
@@ -356,6 +358,18 @@ void unreadable_input_is_a_failure() {
     CHECK(status_with({}) == 0);
 }
 
+// Otherwise a script would take the interrupted commands for a success.
+void an_interrupt_at_the_end_of_the_input_counts() {
+    const ScriptedServer server;
+    Program client(server, "list\n", {.program = interrupted_program});
+    auto peer = server.accept();
+    peer.log_in();
+    CHECK(std::holds_alternative<List>(peer.expect()));
+    peer.reply(ListResult{});
+    (void)client.finish();
+    CHECK(client.exit_status() == 128 + SIGINT);
+}
+
 // nohup ignores SIGHUP before it starts a program.
 void an_ignored_hangup_stays_ignored() {
     const ScriptedServer server;
@@ -385,13 +399,15 @@ void an_ignored_hangup_stays_ignored() {
 } // namespace
 
 int main(int argc, char** argv) {
-    CHECK(argc == 2);
+    CHECK(argc == 3);
     client_program = argv[1];
+    interrupted_program = argv[2];
     CHECK(setenv("TCLI_TOKEN", "synthetic", 1) == 0);
     a_server_cannot_control_the_terminal();
     a_revision_cannot_control_the_terminal();
     only_its_revision_confirms_an_unknown_upload();
     missing_standard_descriptors_are_harmless();
     unreadable_input_is_a_failure();
+    an_interrupt_at_the_end_of_the_input_counts();
     an_ignored_hangup_stays_ignored();
 }

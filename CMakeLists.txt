@@ -129,11 +129,17 @@ if(BUILD_TESTING)
     add_test(NAME tls_tests COMMAND tls_tests)
     set_tests_properties(tls_tests PROPERTIES TIMEOUT 60)
 
+    # The client, interrupted at the end of its input.
+    add_executable(interrupted_tcli apps/tcli.cpp apps/connect.cpp tests/support/interrupt_at_end.cpp)
+    target_link_libraries(interrupted_tcli PRIVATE tcli_client tcli_tls Threads::Threads)
+    target_link_options(interrupted_tcli PRIVATE -Wl,--wrap=read)
+
     # The real client against a scripted server.
     add_executable(program_tests tests/program_tests.cpp tests/support/certificates.cpp)
     target_include_directories(program_tests PRIVATE tests/support)
     target_link_libraries(program_tests PRIVATE tcli_tls tcli_protocol OpenSSL::SSL)
-    add_test(NAME program_tests COMMAND program_tests $<TARGET_FILE:tcli>)
+    add_test(NAME program_tests COMMAND program_tests $<TARGET_FILE:tcli>
+        $<TARGET_FILE:interrupted_tcli>)
     set_tests_properties(program_tests PROPERTIES TIMEOUT 60)
 
     add_executable(auth_store_tests tests/auth_store_tests.cpp)
