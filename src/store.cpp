@@ -299,6 +299,9 @@ struct Record {
 
 struct Store::Core {
     using Key = std::pair<std::string, std::string>; // Namespace, filename.
+    // A function below that takes one needs its caller to hold the mutex of the database named by
+    // the parameter. The compiler checks that there is a lock, but not of which mutex.
+    using Held = std::scoped_lock<std::mutex>;
     struct Reservation {
         std::string revision_id;
         std::string storage_id;
@@ -320,11 +323,11 @@ struct Store::Core {
                                       const std::string& storage_id);
     std::optional<StoreError> promise_space(const Key& key, std::uint64_t size);
     std::uint64_t space_unfinished(const std::string& name_space);
-    std::uint64_t space_published(std::string_view name_space);
+    std::uint64_t space_published(const Held& reader_lock, std::string_view name_space);
     void wrote(const Key& key, std::uint64_t count);
     void release(const Key& key);
     void keep_uncertain(const Key& key);
-    bool is_recorded(std::string_view revision_id);
+    bool is_recorded(const Held& writer_lock, std::string_view revision_id);
     void settle_uncertain();
     std::optional<StoreError> commit(const Key& key, const Record& record);
     // Reports errno. Call it before anything else can change that.
@@ -540,13 +543,13 @@ std::optional<StoreError> Store::Core::reserve(const Key& key, const std::string
 std::optional<StoreError> Store::Core::promise_space(const Key& key, std::uint64_t size) {
     // With a limit for each user, one admission at a time, so that none counts another that is
     // about to be refused.
-    std::unique_lock<std::mutex> admission;
+    std::optional<Held> admission;
     if (space_per_user) {
-        admission = std::unique_lock(reader->mutex());
+        admission.emplace(reader->mutex());
         // First the unfinished uploads. One that is published in between then counts twice,
         // which is safe, instead of not at all.
         const auto unfinished = space_unfinished(key.first);
-        const auto used = unfinished + space_published(key.first) + file_overhead;
+        const auto used = unfinished + space_published(*admission, key.first) + file_overhead;
         if (used > *space_per_user || size > *space_per_user - used) {
             return StoreError::no_space;
         }
@@ -589,8 +592,8 @@ std::uint64_t Store::Core::space_unfinished(const std::string& name_space) {
     return space;
 }
 
-// The caller holds the reader's mutex.
-std::uint64_t Store::Core::space_published(std::string_view name_space) {
+std::uint64_t Store::Core::space_published(const Held& /*reader_lock*/,
+                                           std::string_view name_space) {
     Statement query(*reader, "SELECT count(*), coalesce(sum(file_size), 0) FROM objects "
                              "WHERE namespace = ?1");
     query.blob(1, name_space).step();
@@ -613,8 +616,8 @@ void Store::Core::keep_uncertain(const Key& key) {
     reservations.at(key).uncertain = true;
 }
 
-// The caller holds the writer's mutex, and has settled the database if a commit failed.
-bool Store::Core::is_recorded(std::string_view revision_id) {
+// The caller has settled the database if a commit failed.
+bool Store::Core::is_recorded(const Held& /*writer_lock*/, std::string_view revision_id) {
     Statement query(*writer, "SELECT 1 FROM objects WHERE revision_id = ?1");
     return query.text(1, revision_id).step();
 }
@@ -641,7 +644,7 @@ void Store::Core::settle_uncertain() {
     try {
         writer->settle(); // Decides every earlier commit at once.
         for (const auto& [key, reservation] : uploads) {
-            if (!is_recorded(reservation.revision_id)) {
+            if (!is_recorded(guard, reservation.revision_id)) {
                 remove_object(reservation.storage_id);
             }
             release(key);
@@ -676,8 +679,8 @@ std::optional<StoreError> Store::Core::commit(const Key& key, const Record& reco
     writer->roll_back(); // Some errors leave the transaction open.
     try {
         writer->settle();
-        return is_recorded(record.info.revision_id) ? std::nullopt
-                                                    : std::optional(StoreError::failed);
+        return is_recorded(guard, record.info.revision_id) ? std::nullopt
+                                                           : std::optional(StoreError::failed);
     } catch (const std::exception& cause) {
         failed("settle an uncertain publication", cause);
         return StoreError::uncertain;

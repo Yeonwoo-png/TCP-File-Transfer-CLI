@@ -317,7 +317,7 @@ std::variant<Identity, LoginError> AuthStore::authenticate(std::string_view toke
     const std::lock_guard lock(mutex_);
     Statement select(database_.get(),
                      "SELECT name, token_hash FROM users WHERE token_hash = ?1 AND revoked = 0");
-    if (const auto found = find(select.bind(1, hash).step()); found != Access::allowed) {
+    if (const auto found = find(lock, select.bind(1, hash).step()); found != Access::allowed) {
         return found == Access::revoked ? LoginError::refused : LoginError::unknown;
     }
     return Identity{select.text(0), select.blob(1)};
@@ -327,12 +327,12 @@ Access AuthStore::access(const Identity& identity) {
     const std::lock_guard lock(mutex_);
     Statement select(database_.get(),
                      "SELECT 1 FROM users WHERE name = ?1 AND token_hash = ?2 AND revoked = 0");
-    return find(select.bind(1, identity.user).bind_blob(2, identity.credential).step());
+    return find(lock, select.bind(1, identity.user).bind_blob(2, identity.credential).step());
 }
 
 // What the first step of a lookup says. Rows and their absence are answers, everything else is
-// a failure. The caller holds the mutex.
-Access AuthStore::find(int status) {
+// a failure. The lock keeps the error message that of this lookup.
+Access AuthStore::find(const std::lock_guard<std::mutex>& /*lock*/, int status) {
     if (status == SQLITE_ROW) {
         return Access::allowed;
     }

@@ -408,6 +408,10 @@ check "listing users of a missing directory fails" [ $? = 1 ]
 check "an unknown option is a usage error" [ $? = 2 ]
 check "neither creates the directory" absent mistyped
 check "impossible ports are refused" bash -c "'$bin/tcli' localhost 65537 2>/dev/null; [ \$? = 2 ]"
+check "a client cannot use port 0" bash -c "'$bin/tcli' localhost 0 2>/dev/null; [ \$? = 2 ]"
+"$bin/tcli-server" serve --port 65537 >log 2>&1
+check "a server refuses them too" [ $? = 2 ]
+check "and says why" has "--port needs a number from 0 to 65535" log
 (umask 0777 && "$bin/tcli-server" user add erin --data strict >/dev/null 2>&1)
 check "a strict umask leaves a usable directory" "$bin/tcli-server" user list --data strict
 

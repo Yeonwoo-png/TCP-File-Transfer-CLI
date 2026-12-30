@@ -65,7 +65,7 @@ private:
     struct Close {
         void operator()(sqlite3* database) const;
     };
-    Access find(int status);
+    Access find(const std::lock_guard<std::mutex>& lock, int status);
 
     Log log_;
     std::mutex mutex_; // Guards the connection.

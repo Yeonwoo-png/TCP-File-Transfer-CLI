@@ -1,4 +1,5 @@
 #include "connect.hpp"
+#include "port.hpp"
 #include "standard_descriptors.hpp"
 
 #include <algorithm>
@@ -104,12 +105,6 @@ struct UsageError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-// getaddrinfo would accept 65537 and use port 1.
-bool valid_port(std::string_view text) {
-    return !text.empty() && text.size() <= 5 && text.find_first_not_of("0123456789") == text.npos &&
-           std::stoi(std::string(text)) >= 1 && std::stoi(std::string(text)) <= 65'535;
-}
-
 Options parse_options(const std::vector<std::string>& arguments) {
     Options options;
     std::vector<std::string> places;
@@ -144,7 +139,7 @@ Options parse_options(const std::vector<std::string>& arguments) {
     options.host = places[0];
     if (places.size() == 2) {
         options.port = places[1];
-        if (!valid_port(options.port)) {
+        if (parse_port(options.port).value_or(0) == 0) {
             throw UsageError("PORT is a number from 1 to 65535");
         }
     }
@@ -200,13 +195,13 @@ private:
 class HiddenInput {
 public:
     HiddenInput() {
-        active_ = tcgetattr(STDIN_FILENO, &saved_) == 0;
-        if (active_) {
+        bool hidden = tcgetattr(STDIN_FILENO, &saved_) == 0;
+        if (hidden) {
             termios quiet = saved_;
             quiet.c_lflag &= ~static_cast<tcflag_t>(ECHO);
-            active_ = tcsetattr(STDIN_FILENO, TCSAFLUSH, &quiet) == 0;
+            hidden = tcsetattr(STDIN_FILENO, TCSAFLUSH, &quiet) == 0;
         }
-        if (!active_) {
+        if (!hidden) {
             throw std::runtime_error("cannot hide the token while it is typed");
         }
     }
@@ -216,7 +211,6 @@ public:
 
 private:
     termios saved_{};
-    bool active_ = false;
 };
 
 std::string read_token(const Options& options, LineReader& input, bool interactive) {
@@ -253,6 +247,12 @@ std::string read_token(const Options& options, LineReader& input, bool interacti
 std::optional<std::vector<std::string>> split(std::string_view line) {
     std::vector<std::string> words;
     std::optional<std::string> word;
+    const auto append = [&word](char c) {
+        if (!word) {
+            word.emplace();
+        }
+        *word += c;
+    };
     char quote = 0;
     for (std::size_t i = 0; i < line.size(); ++i) {
         const char c = line[i];
@@ -260,22 +260,24 @@ std::optional<std::vector<std::string>> split(std::string_view line) {
             if (++i == line.size()) {
                 return std::nullopt;
             }
-            word = word.value_or("") + line[i];
+            append(line[i]);
         } else if (quote != 0) {
             if (c == quote) {
                 quote = 0;
             } else {
-                *word += c;
+                append(c);
             }
         } else if (c == '"' || c == '\'') {
             quote = c;
-            word = word.value_or("");
+            if (!word) {
+                word.emplace(); // Even if nothing follows, as in "".
+            }
         } else if (c == ' ' || c == '\t' || c == '\r') {
             if (word) {
                 words.push_back(*std::exchange(word, std::nullopt));
             }
         } else {
-            word = word.value_or("") + c;
+            append(c);
         }
     }
     if (quote != 0) {

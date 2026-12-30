@@ -1,4 +1,5 @@
 #include "failure_log.hpp"
+#include "port.hpp"
 #include "standard_descriptors.hpp"
 
 #include <algorithm>
@@ -254,9 +255,7 @@ int serve(Arguments& arguments) {
     arguments.take_number("--min-transfer-rate", limits.min_transfer_rate, std::uint64_t{1} << 30);
     const auto address = arguments.take("--listen").value_or("");
     const auto port = arguments.take("--port").value_or("7443");
-    // getaddrinfo would accept 65537 and use port 1.
-    if (port.empty() || port.size() > 5 || port.find_first_not_of("0123456789") != port.npos ||
-        std::stoi(port) > 65'535) {
+    if (!parse_port(port)) {
         throw UsageError("--port needs a number from 0 to 65535");
     }
     const auto certificate = arguments.require("--cert");
