@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <set>
@@ -88,7 +89,7 @@ std::vector<std::string> object_names(const FileDescriptor& directory) {
         if (fd >= 0) {
             ::close(fd);
         }
-        throw_errno("list the object directory");
+        throw_errno("list a store directory");
     }
     std::vector<std::string> names;
     for (;;) {
@@ -100,9 +101,15 @@ std::vector<std::string> object_names(const FileDescriptor& directory) {
         names.emplace_back(entry->d_name);
     }
     if (errno != 0) {
-        throw_errno("list the object directory");
+        throw_errno("list a store directory");
     }
     return names;
+}
+
+// Holds the objects that recovery set aside. Empty with errno set if it cannot be opened.
+FileDescriptor open_lost(const FileDescriptor& root) {
+    return FileDescriptor(
+        ::openat(root.get(), "lost", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
 }
 
 // Creates the root as a private directory, durably along with any missing parents.
@@ -301,7 +308,11 @@ struct Store::Core {
 
     Core(const std::filesystem::path& root, StoreHooks store_hooks);
 
-    void recover();
+    void recover(const FileDescriptor& root);
+    void set_aside(const FileDescriptor& root, const std::vector<std::string>& names,
+                   const std::set<std::string>& referenced) const;
+    std::size_t move_objects(const std::vector<std::string>& names, const FileDescriptor& from,
+                             const FileDescriptor& to) const;
     std::optional<Record> find(std::string_view name_space, std::string_view filename);
     std::optional<StoreError> reserve(const Key& key, const std::string& revision_id,
                                       const std::string& storage_id);
@@ -321,7 +332,7 @@ struct Store::Core {
         report(hooks.log, action, cause.what());
         return StoreError::failed;
     }
-    // What stays behind only wastes space, until the store is opened again.
+    // What stays behind only wastes space. Opening the store again deals with it.
     void remove_object(const std::string& name) const {
         if (::unlinkat(objects.get(), name.c_str(), 0) != 0) {
             failed("remove an abandoned object");
@@ -366,9 +377,15 @@ Store::Core::Core(const std::filesystem::path& root, StoreHooks store_hooks)
     }
     objects = open_directory(root / "objects");
     if (new_store) {
-        // The database is durable before the first object, so it was lost. Recovery would
-        // take every object for an orphan.
-        if (std::ranges::any_of(object_names(objects), [](const std::string& name) {
+        // The database is durable before the first object, so it was lost. A new one would
+        // not know the objects.
+        auto names = object_names(objects);
+        if (const auto lost = open_lost(root_directory)) {
+            std::ranges::move(object_names(lost), std::back_inserter(names));
+        } else if (errno != ENOENT) {
+            throw_errno("open the directory of lost files");
+        }
+        if (std::ranges::any_of(names, [](const std::string& name) {
                 return is_storage_id(name) || is_staging_name(name);
             })) {
             throw DatabaseError("missing, but objects exist");
@@ -386,12 +403,12 @@ Store::Core::Core(const std::filesystem::path& root, StoreHooks store_hooks)
     if (writer->text_of("PRAGMA user_version") != schema_version) {
         throw DatabaseError("unknown schema version");
     }
-    recover();
+    recover(root_directory);
     reader.emplace(root / "store.db");
 }
 
-// Runs before any upload exists. A database fault throws before anything else is deleted.
-void Store::Core::recover() {
+// Runs before any upload exists. A database fault throws before anything else is touched.
+void Store::Core::recover(const FileDescriptor& root) {
     if (writer->text_of("PRAGMA quick_check(1)") != "ok") {
         throw DatabaseError("damaged");
     }
@@ -404,24 +421,82 @@ void Store::Core::recover() {
     }
 
     const auto names = object_names(objects);
-    const auto remove = [&](const std::string& name) {
-        if (::unlinkat(objects.get(), name.c_str(), 0) != 0) {
-            throw_errno("remove an abandoned object");
-        }
-    };
     // No record can refer to a staging file, and one may fill the disk that settling needs.
     for (const auto& name : names) {
-        if (is_staging_name(name)) {
-            remove(name);
+        if (is_staging_name(name) && ::unlinkat(objects.get(), name.c_str(), 0) != 0) {
+            throw_errno("remove an abandoned object");
         }
     }
     writer->settle();
     // A referenced object that is missing keeps its record, and open reports the fault.
-    for (const auto& name : names) {
-        if (is_storage_id(name) && !referenced.contains(name)) {
-            remove(name);
+    set_aside(root, names, referenced);
+}
+
+// An object without a record belongs to an unconfirmed upload, or the database lost a commit.
+// Nothing tells them apart, so none is deleted. An object returns when its record does. One
+// that cannot be moved stays where it is, which harms nobody.
+void Store::Core::set_aside(const FileDescriptor& root, const std::vector<std::string>& names,
+                            const std::set<std::string>& referenced) const {
+    std::vector<std::string> unrecorded;
+    std::ranges::copy_if(names, std::back_inserter(unrecorded), [&](const std::string& name) {
+        return is_storage_id(name) && !referenced.contains(name);
+    });
+    if (!unrecorded.empty()) {
+        // Synchronize an existing directory too. A crash may have come before that.
+        if ((::mkdirat(root.get(), "lost", 0700) != 0 && errno != EEXIST) ||
+            ::fsync(root.get()) != 0) {
+            failed("create the directory of lost files");
+            return;
         }
     }
+    const auto lost = open_lost(root);
+    if (!lost) {
+        if (errno != ENOENT) {
+            failed("open the directory of lost files");
+        }
+        return;
+    }
+    std::vector<std::string> returning;
+    try {
+        const std::set<std::string> present(names.begin(), names.end());
+        std::ranges::copy_if(
+            object_names(lost), std::back_inserter(returning), [&](const std::string& name) {
+                return is_storage_id(name) && referenced.contains(name) && !present.contains(name);
+            });
+    } catch (const std::system_error& cause) {
+        failed("look for returning files in lost", cause);
+    }
+
+    if (const auto count = move_objects(returning, lost, objects); count > 0) {
+        report(hooks.log, "recover", std::to_string(count) + " files returned from lost");
+    }
+    if (const auto count = move_objects(unrecorded, objects, lost); count > 0) {
+        report(hooks.log, "recover",
+               std::to_string(count) + " files without a record moved to lost");
+    }
+}
+
+// Returns how many it moved. Never replaces a file.
+std::size_t Store::Core::move_objects(const std::vector<std::string>& names,
+                                      const FileDescriptor& from, const FileDescriptor& to) const {
+    std::size_t moved = 0;
+    int error = 0;
+    for (const auto& name : names) {
+        if (::renameat2(from.get(), name.c_str(), to.get(), name.c_str(), RENAME_NOREPLACE) == 0) {
+            ++moved;
+        } else {
+            error = errno;
+        }
+    }
+    if (error != 0) {
+        errno = error;
+        failed("move " + std::to_string(names.size() - moved) + " files to or from lost");
+    }
+    // After a crash each file is in one of the two places, and the next recovery repeats this.
+    if (moved > 0 && (::fsync(to.get()) != 0 || ::fsync(from.get()) != 0)) {
+        failed("synchronize the directory of lost files");
+    }
+    return moved;
 }
 
 std::optional<Record> Store::Core::find(std::string_view name_space, std::string_view filename) {

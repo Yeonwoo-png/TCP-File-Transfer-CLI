@@ -63,6 +63,8 @@ Assume one server process exclusively owns the store on a local Linux filesystem
 
 **Recovery before accepting clients.** After SQLite recovery, remove abandoned staging files and reconcile generated objects against all revision references while no publishers are active. Preserve anything uncertain. Stop destructive cleanup on database errors. Treat missing referenced bytes as a storage fault. An orphan is preferable to a committed row pointing at missing content.
 
+An object without a revision reference moves to `store/lost/` and is never deleted, because an interrupted publication looks the same as a commit that the database lost. It returns when its reference does. See [decision 020](DECISIONS.md#020--set-aside-objects-without-a-record).
+
 **Downloads.** Pin one immutable object and its original size and verified upload digest. Send that stored digest as the trailer. A fresh checksum of damaged stored bytes would let the client accept corrupted content. The client hashes while receiving into a temporary file beside the requested local destination. Verify before publication. Default to refusing local overwrite. Never let a server-supplied name select an arbitrary local path.
 
 ## P3 · Delivery order and tooling

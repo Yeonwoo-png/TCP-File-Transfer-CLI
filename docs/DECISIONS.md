@@ -1,6 +1,6 @@
 # TCP Transfer CLI — decision log
 
-Decisions 001–018 remain in force. On 17 December 2026 the owner approved [P1](PROTOCOL.md) and [P2–P3](ARCHITECTURE.md) with two clarifications. Decision 007 takes precedence over STORE_FAILED on any digest mismatch. Under decision 003, every pending write must complete successfully before final verification and publication. On 21 December 2026 the owner approved decision 018, which changes the codec interface and the ERROR code for a field of the wrong JSON type. Frame bytes are unchanged. Decision 019 is deferred and changes nothing yet.
+Decisions 001–018 remain in force. On 17 December 2026 the owner approved [P1](PROTOCOL.md) and [P2–P3](ARCHITECTURE.md) with two clarifications. Decision 007 takes precedence over STORE_FAILED on any digest mismatch. Under decision 003, every pending write must complete successfully before final verification and publication. On 21 December 2026 the owner approved decision 018, which changes the codec interface and the ERROR code for a field of the wrong JSON type. Frame bytes are unchanged. Decision 019 is deferred and changes nothing yet. On 29 December 2026 the owner approved decision 020, which changes recovery in P2.
 
 ## 001 · Create-only uploads in the first milestone
 
@@ -313,3 +313,21 @@ The proposal is to move the log into `auth.db` with a checkpoint after every cha
 **Tradeoff.** A checkpoint cannot finish while a lookup still reads the older state, so a command would have to retry and to report a change that is made but not yet checkpointed. With a rollback journal instead of a log, every confirmed change would be in `auth.db` itself, but lookups and changes would block each other. A change counter kept elsewhere would also detect an older `auth.db`, but adds state that must stay consistent across two files.
 
 **Reconsider** if the server has to survive the loss of single files, or if backups are taken while it runs.
+
+## 020 · Set aside objects without a record
+
+**Accepted · 29 December 2026**
+
+Recovery used to delete every object that no record mentions. Such an object is left by a publication that was interrupted before its commit, but also by a commit that the database lost, for example with `store.db-wal` or after an older `store.db` was put back. The second kind was acknowledged, and nothing in the object tells the two apart.
+
+Recovery now moves these objects to `store/lost/` and logs how many. If a restored database mentions an object there, recovery moves it back. It never replaces a file. If `store.db` is missing, objects in `store/lost/` keep the server from creating a new one, like those in `store/objects/`. An object that cannot be moved stays in place, and the server logs that and starts. Staging files are still deleted, because no acknowledged upload has one. Publication does not change.
+
+**Reasoning.** Deleting is the only step that cannot be undone, and recovery cannot know that it is safe.
+
+**Tradeoff.** The administrator has to delete files from `store/lost/`, which grows by at most the uploads being published at each crash, or by everything that a database lost. An object there has no name or owner, and only its database can tell them. Leaving objects in place would be simpler, but would hide them among live files. Marking objects as acknowledged could tell the two kinds apart, but changes every publication.
+
+**Acceptance criteria**
+
+- Lose the log of the database after acknowledged uploads. No file is deleted, and restoring the database with its log makes them available again.
+- Interrupt recovery at any synchronization. Every object still exists, and the next recovery completes.
+- Block the move with a file, a link, an object of the same name or a failing disk. The object stays, and the server starts and logs it.

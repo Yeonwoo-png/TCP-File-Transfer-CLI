@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -283,6 +284,18 @@ std::vector<fs::path> object_files(const fs::path& root) {
         files.push_back(entry.path());
     }
     return files;
+}
+
+// An object that no record mentions, as an interrupted publication leaves behind.
+fs::path add_unrecorded(const fs::path& root, char id, std::string_view content) {
+    const auto path = root / "objects" / std::string(32, id);
+    std::ofstream(path) << content;
+    return path;
+}
+
+std::string text_of(const fs::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(file), {}};
 }
 
 bool refuses_to_open(const fs::path& root) {
@@ -1000,14 +1013,236 @@ void test_failed_settlement_keeps_orphans() {
         Store store(temp.store());
         put(store, "a", "content");
     }
-    const auto orphan = temp.store() / "objects" / std::string(32, 'a');
-    std::ofstream(orphan) << "perhaps committed";
+    const auto orphan = add_unrecorded(temp.store(), 'a', "perhaps committed");
     database_sync_fails = true;
     CHECK(refuses_to_open(temp.store()));
     database_sync_fails = false;
     CHECK(fs::exists(orphan));
     Store store(temp.store());
     CHECK(!fs::exists(orphan));
+    CHECK(text_of(temp.store() / "lost" / orphan.filename()) == "perhaps committed");
+}
+
+// Without its log the database is valid but older, and does not know acknowledged files.
+void test_files_of_lost_commits_are_kept() {
+    TempRoot temp;
+    run_until_killed([&](auto) {
+        Store store(temp.store());
+        put(store, "a", "acknowledged");
+        put(store, "b", "as well");
+        ::raise(SIGKILL);
+    });
+    const auto lost = temp.store() / "lost";
+    const auto aside = temp.store().parent_path() / "aside";
+    fs::create_directory(aside);
+    for (const char* name : {"store.db", "store.db-wal"}) {
+        fs::copy_file(temp.store() / name, aside / name);
+    }
+    fs::remove(temp.store() / "store.db-wal");
+
+    std::vector<std::string> lines;
+    const StoreHooks hooks{nullptr, [&](std::string_view line) { lines.emplace_back(line); }};
+    {
+        Store store(temp.store(), hooks);
+        CHECK(open_error(store, "a") == StoreError::not_found);
+        CHECK(object_files(temp.store()).empty());
+        std::set<std::string> kept;
+        for (const auto& entry : fs::directory_iterator(lost)) {
+            kept.insert(text_of(entry.path()));
+        }
+        CHECK((kept == std::set{"acknowledged"s, "as well"s}));
+        CHECK((fs::status(lost).permissions() & fs::perms::mask) == fs::perms::owner_all);
+        CHECK(lines.size() == 1 && lines[0].find('2') != std::string::npos);
+        put(store, "a", "a new file");
+    }
+    lines.clear();
+    { Store store(temp.store(), hooks); }
+    CHECK(lines.empty()); // Files that were moved before are no news.
+
+    // The matching database brings its files back. The new one is now without a record.
+    for (const char* name : {"store.db", "store.db-wal", "store.db-shm"}) {
+        fs::remove(temp.store() / name);
+    }
+    for (const char* name : {"store.db", "store.db-wal"}) {
+        fs::copy_file(aside / name, temp.store() / name);
+    }
+    Store store(temp.store(), hooks);
+    CHECK(content_of(store, "a") == "acknowledged");
+    CHECK(content_of(store, "b") == "as well");
+    CHECK(text_of(fs::directory_iterator(lost)->path()) == "a new file");
+    CHECK(std::distance(fs::directory_iterator(lost), {}) == 1);
+    CHECK(lines.size() == 2);
+}
+
+void test_files_that_cannot_be_moved_stay() {
+    enum class Obstacle { file, link, same_name, unsyncable };
+    for (const auto obstacle :
+         {Obstacle::file, Obstacle::link, Obstacle::same_name, Obstacle::unsyncable}) {
+        TempRoot temp;
+        {
+            Store store(temp.store());
+            put(store, "a", "content");
+        }
+        CHECK(!fs::exists(temp.store() / "lost")); // Made only when it is needed.
+        const std::set orphans{add_unrecorded(temp.store(), 'a', "perhaps committed"),
+                               add_unrecorded(temp.store(), 'b', "perhaps committed")};
+        // Block the one that is listed first, so that the other comes after a failure.
+        const auto files = object_files(temp.store());
+        const auto orphan = *std::ranges::find_if(
+            files, [&](const fs::path& file) { return orphans.contains(file); });
+        const auto lost = temp.store() / "lost";
+        const auto elsewhere = temp.store().parent_path() / "elsewhere";
+        fs::create_directory(elsewhere);
+        if (obstacle == Obstacle::file) {
+            std::ofstream(lost) << "not a directory";
+        } else if (obstacle == Obstacle::link) {
+            fs::create_directory_symlink(elsewhere, lost);
+        } else if (obstacle == Obstacle::same_name) {
+            fs::create_directory(lost);
+            std::ofstream(lost / orphan.filename()) << "an earlier one";
+        } else {
+            unsyncable_type = S_IFDIR;
+        }
+
+        std::vector<std::string> lines;
+        Store store(temp.store(),
+                    {nullptr, [&](std::string_view line) { lines.emplace_back(line); }});
+        unsyncable_type = 0;
+        CHECK(text_of(orphan) == "perhaps committed");
+        CHECK(fs::is_empty(elsewhere));
+        CHECK(lines.size() == (obstacle == Obstacle::same_name ? 2 : 1));
+        if (obstacle == Obstacle::same_name) {
+            CHECK(text_of(lost / orphan.filename()) == "an earlier one");
+            // One file in the way does not keep the others from moving.
+            for (const auto& other : orphans) {
+                CHECK(fs::exists(other) == (other == orphan));
+                CHECK(other == orphan || text_of(lost / other.filename()) == "perhaps committed");
+            }
+        }
+        CHECK(content_of(store, "a") == "content");
+        put(store, "b", "still works");
+    }
+}
+
+// Moves the only stored object, as if its record had been lost for a while.
+void move_to_lost(const fs::path& root) {
+    const auto file = fs::directory_iterator(root / "objects")->path();
+    fs::create_directory(root / "lost");
+    fs::rename(file, root / "lost" / file.filename());
+}
+
+void test_unreadable_lost_files_do_not_stop_the_store() {
+    if (::geteuid() == 0) {
+        return; // Permissions do not stop root.
+    }
+    for (const auto permissions :
+         {fs::perms::none, fs::perms::owner_read, fs::perms::owner_write | fs::perms::owner_exec}) {
+        TempRoot temp;
+        {
+            Store store(temp.store());
+            put(store, "a", "content");
+        }
+        const auto orphan = add_unrecorded(temp.store(), 'a', "perhaps committed");
+        const auto lost = temp.store() / "lost";
+        fs::create_directory(lost);
+        fs::permissions(lost, permissions);
+        std::vector<std::string> lines;
+        {
+            Store store(temp.store(),
+                        {nullptr, [&](std::string_view line) { lines.emplace_back(line); }});
+            CHECK(content_of(store, "a") == "content");
+        }
+        fs::permissions(lost, fs::perms::owner_all);
+        CHECK(!lines.empty());
+        CHECK(fs::exists(orphan) != fs::exists(lost / orphan.filename()));
+    }
+}
+
+void test_returning_files_are_synchronized() {
+    TempRoot temp;
+    {
+        Store store(temp.store());
+        put(store, "a", "content");
+    }
+    move_to_lost(temp.store());
+    std::vector<std::string> lines;
+    unsyncable_type = S_IFDIR;
+    Store store(temp.store(), {nullptr, [&](std::string_view line) { lines.emplace_back(line); }});
+    unsyncable_type = 0;
+    CHECK(content_of(store, "a") == "content");
+    CHECK(std::ranges::any_of(lines, [](const std::string& line) {
+        return line.find("Input/output error") != line.npos;
+    }));
+}
+
+// For example after a backup was copied over the directory.
+void test_a_second_copy_is_no_failure() {
+    TempRoot temp;
+    {
+        Store store(temp.store());
+        put(store, "a", "content");
+    }
+    const auto file = fs::directory_iterator(temp.store() / "objects")->path();
+    fs::create_directory(temp.store() / "lost");
+    fs::copy_file(file, temp.store() / "lost" / file.filename());
+    std::vector<std::string> lines;
+    Store store(temp.store(), {nullptr, [&](std::string_view line) { lines.emplace_back(line); }});
+    CHECK(content_of(store, "a") == "content");
+    CHECK(lines.empty());
+}
+
+// A new database would forget the names of the files that were set aside.
+void test_lost_database_with_only_lost_files_is_refused() {
+    TempRoot temp;
+    {
+        Store store(temp.store());
+        put(store, "a", "content");
+    }
+    move_to_lost(temp.store());
+    const auto aside = temp.store().parent_path() / "aside.db";
+    fs::rename(temp.store() / "store.db", aside);
+    const auto before = snapshot(temp.store());
+    CHECK(refuses_to_open(temp.store()));
+    CHECK(snapshot(temp.store()) == before);
+    fs::rename(aside, temp.store() / "store.db");
+    Store store(temp.store());
+    CHECK(content_of(store, "a") == "content");
+}
+
+void test_interrupted_recovery_keeps_every_file() {
+    bool finished = false;
+    int sync = 1;
+    for (; !finished; ++sync) {
+        TempRoot temp;
+        {
+            Store store(temp.store());
+            put(store, "a", "content");
+        }
+        // One file has to leave and the other has to return.
+        const auto lost = temp.store() / "lost";
+        const auto orphan = add_unrecorded(temp.store(), 'a', "perhaps committed");
+        fs::create_directory(lost);
+        for (const auto& file : object_files(temp.store())) {
+            if (file != orphan) {
+                fs::rename(file, lost / file.filename());
+            }
+        }
+        const auto child = ::fork();
+        CHECK(child >= 0);
+        if (child == 0) {
+            kill_at_sync = sync;
+            { Store store(temp.store()); }
+            ::_exit(EXIT_SUCCESS);
+        }
+        int status = 0;
+        CHECK(::waitpid(child, &status, 0) == child);
+        finished = WIFEXITED(status);
+        CHECK(finished ? WEXITSTATUS(status) == EXIT_SUCCESS : WTERMSIG(status) == SIGKILL);
+        Store store(temp.store());
+        CHECK(content_of(store, "a") == "content");
+        CHECK(text_of(lost / orphan.filename()) == "perhaps committed");
+    }
+    CHECK(sync > 3); // Recovery was interrupted at several points.
 }
 
 void test_damaged_index_stops_recovery() {
@@ -1282,6 +1517,13 @@ int main() {
     test_failed_creation_can_be_repeated();
     test_recovery_frees_a_full_disk();
     test_failed_settlement_keeps_orphans();
+    test_files_of_lost_commits_are_kept();
+    test_files_that_cannot_be_moved_stay();
+    test_unreadable_lost_files_do_not_stop_the_store();
+    test_returning_files_are_synchronized();
+    test_a_second_copy_is_no_failure();
+    test_lost_database_with_only_lost_files_is_refused();
+    test_interrupted_recovery_keeps_every_file();
     test_damaged_index_stops_recovery();
     test_database_files_are_private();
     test_failed_synchronization_is_not_published();
