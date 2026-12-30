@@ -1,6 +1,6 @@
 # TCP Transfer CLI — decision log
 
-Decisions 001–018 remain in force, except where a later decision replaces them. On 17 December 2026 the owner approved [P1](PROTOCOL.md) and [P2–P3](ARCHITECTURE.md) with two clarifications. Decision 007 takes precedence over STORE_FAILED on any digest mismatch. Under decision 003, every pending write must complete successfully before final verification and publication. On 21 December 2026 the owner approved decision 018, which changes the codec interface and the ERROR code for a field of the wrong JSON type. Frame bytes are unchanged. Decision 019 is deferred and changes nothing yet. On 29 December 2026 the owner approved decision 020, which changes recovery in P2. On the same day the owner approved decisions 021–024, which change timeouts, revocation, the space one user can take and the worker queue of decision 014. Later that day the owner approved amendments to decisions 022–024 and decision 025, which replaces decision 016 and the queue limit of decision 014.
+Decisions 001–018 remain in force, except where a later decision replaces them. On 17 December 2026 the owner approved [P1](PROTOCOL.md) and [P2–P3](ARCHITECTURE.md) with two clarifications. Decision 007 takes precedence over STORE_FAILED on any digest mismatch. Under decision 003, every pending write must complete successfully before final verification and publication. On 21 December 2026 the owner approved decision 018, which changes the codec interface and the ERROR code for a field of the wrong JSON type. Frame bytes are unchanged. Decision 019 is deferred and changes nothing yet. On 29 December 2026 the owner approved decision 020, which changes recovery in P2. On the same day the owner approved decisions 021–024, which change timeouts, revocation, the space one user can take and the worker queue of decision 014. Later that day the owner approved amendments to decisions 022–024 and decision 025, which replaces decision 016 and the queue limit of decision 014. On 30 December 2026 the owner approved a clarification of the acceptance criteria of decision 021, which changes no limit and no behaviour.
 
 ## 001 · Create-only uploads in the first milestone
 
@@ -340,7 +340,7 @@ Recovery now moves these objects to `store/lost/` and logs how many. If a restor
 
 ## 021 · Require a minimum transfer rate
 
-**Accepted · 29 December 2026**
+**Accepted · 29 December 2026. Clarified · 30 December 2026**
 
 The standard for this decision and the related ones: one authenticated user, whether faulty, selfish or using a leaked token, must not deny service to other users. Limits count per user across all connections and tokens. Several users acting together are out of scope.
 
@@ -362,7 +362,19 @@ Any byte used to renew the 60-second transfer timeout, so one byte a minute coul
 - Start fast, then dribble. The early speed earns no extra time.
 - Fill both buffers repeatedly while the disk is held. Each wait preserves the time left and the progress, and a wait longer than the window does not end the transfer.
 - Read a reply one byte at a time. It does not extend the step.
-- Measure in both directions at default settings with a deliberately slow peer. At 96 KiB/s a transfer is never cut off. At 32 KiB/s it is always cut off within three windows of client time. Record the actual cutoff in MEASUREMENTS.md. If downloads fail, try `TCP_NOTSENT_LOWAT` and return to the owner before changing the default.
+- Measure in both directions at default settings with a deliberately slow peer. At 96 KiB/s a transfer is never cut off. At 32 KiB/s it is always cut off within three windows of client time, 180 seconds by default. *(Clarified.)* The server has to end it by then, as defined below. Record the actual cutoff in MEASUREMENTS.md. If downloads fail, try `TCP_NOTSENT_LOWAT` and return to the owner before changing the default.
+
+**Clarified · 30 December 2026.** The end of a slow transfer has three moments, and the three windows apply to the first.
+
+- **The server ends the transfer.** It notices that the window has run out and closes the connection. Client time is the time in which the window runs. It starts with the body and leaves out server waits.
+- **The server releases what the transfer held.** Its slot, buffers and name become free right after the close, or once a disk job that is still running returns, as decisions 012 and 024 describe.
+- **The client sees the connection end.** A client that reads slowly first gets what the kernel already holds, so it can notice minutes later. The criterion does not limit this. By then the transfer no longer holds a slot.
+
+**Conditions and limits.** The criterion was measured over loopback TLS on one machine, with the default rate and window and a client that reads at a steady rate. The server ended all 55 downloads at 32 KiB/s within 121 seconds, also with larger socket buffers. Clients with default buffers noticed after 189 to 206 seconds. [MEASUREMENTS.md](MEASUREMENTS.md#when-a-slow-transfer-ends) has the details.
+
+- Kernel buffering can earn a download more windows than its client's rate would. To pass 180 seconds at 32 KiB/s, the kernel would have to hold at least 5.6 MiB at one time and accept it at the right moments. With default buffers it held at most 4.2 MiB. A client that asked for a larger receive buffer reached 11.8 MiB and was still ended within 116 seconds. So the measurements meet the target, but do not prove it for every client and kernel setting.
+- Closer to the minimum rate a download can last longer. At 60 KiB/s the longest took 210 seconds. The criterion sets no limit there.
+- A slow physical network was not measured.
 
 ## 022 · Stop active transfers after a revocation
 
