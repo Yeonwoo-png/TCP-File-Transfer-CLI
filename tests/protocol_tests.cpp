@@ -52,12 +52,12 @@ std::string make_frame(Type type, std::string_view json) {
     return bytes;
 }
 
-std::string quoted(std::string_view text) {
+std::string json_string(std::string_view text) {
     return '"' + std::string(text) + '"';
 }
 
 std::string entry_json(std::string_view name) {
-    return R"({"filename":)" + quoted(name) + R"(,"file_size":0,"revision_id":"r"})";
+    return R"({"filename":)" + json_string(name) + R"(,"file_size":0,"revision_id":"r"})";
 }
 
 void expect_complete(const DecodeResult& result, std::size_t consumed, const Message& message) {
@@ -260,13 +260,13 @@ void malformed_metadata() {
 void filename_rules() {
     for (auto name : {"", ".", "..", "a/b", R"(a\\b)", R"(a\u0000)", R"(a\n)", R"(\u007f)",
                       R"(\u0080)", R"(\u009f)"}) {
-        expect_rejected(Type::download, R"({"filename":)" + quoted(name) + "}",
+        expect_rejected(Type::download, R"({"filename":)" + json_string(name) + "}",
                         RequestError::invalid_name);
     }
 
     const auto name = std::string(253, 'a') + "\xc3\xa9";
-    expect_valid(Download{name}, R"({"filename":)" + quoted(name) + "}");
-    expect_invalid(Download{name + "x"}, R"({"filename":)" + quoted(name + "x") + "}",
+    expect_valid(Download{name}, R"({"filename":)" + json_string(name) + "}");
+    expect_invalid(Download{name + "x"}, R"({"filename":)" + json_string(name + "x") + "}",
                    RequestError::invalid_name);
 }
 
@@ -303,8 +303,8 @@ void control_schemas() {
 
     expect_valid(Ready{}, "{}");
     const auto id = std::string(128, 'r');
-    expect_valid(Ready{id}, R"({"revision_id":)" + quoted(id) + "}");
-    expect_invalid(Ready{id + "r"}, R"({"revision_id":)" + quoted(id + "r") + "}");
+    expect_valid(Ready{id}, R"({"revision_id":)" + json_string(id) + "}");
+    expect_invalid(Ready{id + "r"}, R"({"revision_id":)" + json_string(id + "r") + "}");
     expect_invalid(Ready{"\xc3\xa9"}, "{\"revision_id\":\"\xc3\xa9\"}");
     expect_invalid(Ready{""}, R"({"revision_id":""})");
     expect_rejected(Type::ready, R"({"revision_id":"r","extra":true})");
@@ -323,8 +323,8 @@ void control_schemas() {
 
 void list_schemas() {
     const auto cursor = std::string(1024, 'c');
-    expect_valid(List{cursor}, R"({"cursor":)" + quoted(cursor) + "}");
-    expect_invalid(List{cursor + "c"}, R"({"cursor":)" + quoted(cursor + "c") + "}",
+    expect_valid(List{cursor}, R"({"cursor":)" + json_string(cursor) + "}");
+    expect_invalid(List{cursor + "c"}, R"({"cursor":)" + json_string(cursor + "c") + "}",
                    RequestError::invalid_cursor);
     expect_invalid(List{"\xc3\xa9"}, "{\"cursor\":\"\xc3\xa9\"}", RequestError::invalid_cursor);
 
@@ -374,7 +374,7 @@ void no_metadata_is_slow_to_reject() {
         return items;
     };
     const auto harmless =
-        make_frame(Type::auth, R"({"token":)" + quoted(std::string(60'000, 'a')) + "}");
+        make_frame(Type::auth, R"({"token":)" + json_string(std::string(60'000, 'a')) + "}");
     const auto limit = 20 * decoding_time(harmless);
     const auto numbers_then_objects = repeated("0,", 32'000) + repeated("{},", 32'000);
     for (const auto& json : {
