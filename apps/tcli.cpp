@@ -1,4 +1,3 @@
-// The interactive client.
 #include "connect.hpp"
 #include "standard_descriptors.hpp"
 

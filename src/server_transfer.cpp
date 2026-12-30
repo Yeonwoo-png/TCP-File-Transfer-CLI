@@ -67,8 +67,6 @@ Server::Loop::Buffer::~Buffer() {
     }
 }
 
-// Operations and their jobs.
-
 void Server::Loop::finish_jobs(Workers& workers) {
     for (auto& done : workers.take_completions()) {
         if (done.error) {
@@ -167,10 +165,10 @@ Server::Loop::Connection* Server::Loop::owner_of(const Operation& operation) {
     return connection && connection->operation == operation.id.operation ? connection : nullptr;
 }
 
-// Login and requests. An identity job first checks the user of every request, before the reply
-// says anything else and before the request takes a slot or a storage worker. While the answer
-// is unknown, no work starts and the connection closes without a reply, because FORBIDDEN
-// would claim that the user was revoked.
+// An identity job first checks the user of every request, before the reply says anything else
+// and before the request takes a slot or a storage worker. While the answer is unknown, no work
+// starts and the connection closes without a reply, because FORBIDDEN would claim that the user
+// was revoked.
 
 void Server::Loop::log_in(Connection& connection, std::string token) {
     auto job = [&users = identities, token = std::move(token)] {
@@ -340,8 +338,6 @@ void Server::Loop::end_unanswered_sessions() {
     }
 }
 
-// Admission of transfers.
-
 std::size_t Server::Loop::transfers_of(const std::string& user) const {
     return static_cast<std::size_t>(std::ranges::count_if(operations, [&](const auto& entry) {
         return entry.second->transfer && entry.second->user == user;
@@ -438,8 +434,8 @@ void Server::Loop::offer(Operation& operation, Connection& connection, const Mes
     drive(connection);
 }
 
-// Transfer progress. The socket side calls store_next and read_ahead as it fills and
-// drains buffers, and so does every finished job.
+// The socket side calls store_next and read_ahead as it fills and drains buffers, and so does
+// every finished job.
 
 void Server::Loop::store_next(Operation& operation) {
     auto& transfer = *operation.transfer;
@@ -549,7 +545,6 @@ void Server::Loop::on_read_done(Operation& operation, Completion& done) {
     drive(*connection);
 }
 
-// Close the connection, if there still is one, and give everything back.
 void Server::Loop::fail_transfer(Operation& operation) {
     operation.transfer->complete = false;
     if (auto* connection = owner_of(operation)) {

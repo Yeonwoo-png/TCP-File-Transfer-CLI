@@ -35,7 +35,6 @@ struct Channel {
         CHECK(::fcntl(writer, F_SETFL, 0) == 0);
     }
 
-    // Everything written so far.
     std::string drain() const {
         CHECK(::fcntl(reader, F_SETFL, O_NONBLOCK) == 0);
         std::string all;

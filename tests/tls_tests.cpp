@@ -211,7 +211,6 @@ std::string pattern(std::size_t size) {
     return bytes;
 }
 
-// One read of up to size bytes, appended to into.
 IoStatus read_into(Transport& from, std::string& into, std::size_t size = 65536) {
     std::vector<std::byte> buffer(size);
     const auto result = from.read(buffer);
@@ -758,7 +757,6 @@ public:
         }
     }
 
-    // Exactly size bytes.
     std::string take(std::size_t size) {
         std::string bytes;
         while (bytes.size() < size) {
@@ -920,7 +918,6 @@ int main(int argc, char** argv) {
         TEST(a_login_never_reaches_the_wrong_server),
 #undef TEST
     };
-    // An argument selects one test.
     for (const auto& [name, run] : tests) {
         if (argc < 2 || name == argv[1]) {
             run();

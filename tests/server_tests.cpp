@@ -122,7 +122,6 @@ public:
         return expect();
     }
 
-    // Asks for an upload that must be accepted and returns its revision ID.
     std::string start_upload(const std::string& name, std::uint64_t size) {
         const auto reply = ask(Upload{name, size});
         const auto* ready = std::get_if<Ready>(&reply);
@@ -143,7 +142,6 @@ public:
         return count == 0 || (count < 0 && errno == ECONNRESET);
     }
 
-    // The server sent nothing for a moment.
     bool silent() {
         pollfd wait{socket_, POLLIN, 0};
         return poll(&wait, 1, 50) == 0;
@@ -211,7 +209,6 @@ private:
     test::TempDirectory directory_;
 };
 
-// The server used no more than a sliver of the time it was given.
 void expect_no_spin(Loopback& server) {
     const auto before = server.cpu_time();
     std::this_thread::sleep_for(200ms);
@@ -245,8 +242,6 @@ public:
 private:
     std::vector<std::unique_ptr<Raw>> sessions_;
 };
-
-// Sessions
 
 void login_opens_a_session_that_lists_and_leaves() {
     Loopback server;
@@ -303,8 +298,6 @@ void an_invalid_limit_is_refused() {
     limits.min_transfer_rate = UINT64_MAX / 1'000; // Times 60'000 ms this wraps around.
     CHECK(refused(limits));
 }
-
-// Transfers
 
 void files_of_every_size_round_trip(IoCaps server_caps, IoCaps client_caps) {
     LoopbackOptions options;
@@ -379,8 +372,6 @@ void listing_returns_every_entry_once() {
     CHECK(entries_of(client) == expected);
     CHECK(peer.ask(List{"zz"}) == error("INVALID_CURSOR"));
 }
-
-// Reservations and finalization
 
 void one_name_has_one_uploader() {
     Loopback server;
@@ -497,8 +488,6 @@ void bytes_left_behind_by_a_disconnect_count(bool reset, bool complete) {
     }
 }
 
-// Framing
-
 void bad_requests_leave_the_session_usable() {
     Limits limits;
     limits.max_file_size = 1000;
@@ -601,8 +590,6 @@ void early_bytes_close_the_session() {
     server.await(no_connections);
 }
 
-// Downloads
-
 void a_download_waits_for_ready() {
     Loopback server;
     Raw peer(server, "alice");
@@ -662,8 +649,6 @@ void an_interrupted_download_leaves_nothing() {
     server.await_idle();
 }
 
-// Cancellation of a pending upload
-
 void a_cancelled_upload_never_comes_back() {
     Loopback server;
     const auto leave = [&](Gate& gate, std::size_t transfers) {
@@ -698,8 +683,6 @@ void a_cancelled_upload_never_comes_back() {
     CHECK(fresh.expect() == Message{Success{revision}});
     CHECK((visible(server, "held") == std::vector{FileInfo{"a", 3, revision}}));
 }
-
-// Capacity
 
 void a_full_server_answers_busy() {
     LoopbackOptions options;
@@ -916,7 +899,7 @@ void waiting_jobs_all_run() {
     CHECK(now.transfers == 0 && now.payload_buffers == 0 && now.peak_payload_buffers <= 16);
 }
 
-// The transfer's job was waiting when the client left. The job must not run later.
+// The transfer's job was waiting when the client left.
 void a_cancelled_job_never_runs() {
     LoopbackOptions options;
     options.limits.workers = 1;
@@ -942,7 +925,7 @@ void a_cancelled_job_never_runs() {
     (void)fresh.start_upload("b", 3);
 }
 
-// The write of a complete upload still waits. Losing the client does not cancel it.
+// The write of a complete upload still waits.
 void a_waiting_complete_upload_is_not_cancelled() {
     LoopbackOptions options;
     options.limits.workers = 1;
@@ -960,8 +943,6 @@ void a_waiting_complete_upload_is_not_cancelled() {
     }
     CHECK((visible(server) == std::vector{FileInfo{"a", 3, revision}}));
 }
-
-// Authorization
 
 void a_revoked_user_is_refused_first() {
     LoopbackOptions options;
@@ -1144,7 +1125,7 @@ void a_waiting_request_is_not_answered(Ending ending) {
     waiting[0]->write(frame(List{}));
     waiting[1]->write(frame(Upload{"b", 3}));
     waiting[2]->write(frame(Download{"a"}));
-    // All three users were checked, as the last two hold a slot.
+    // All three requests were checked, as the last two hold a slot.
     server.await([](const ServerStats& now) { return now.transfers == 3; });
     CHECK(waiting[0]->silent());
     switch (ending) {
@@ -1353,8 +1334,6 @@ void a_download_that_completes_is_not_reported() {
     CHECK(lines.take().empty());
 }
 
-// Storage failures
-
 void a_definitive_publication_failure_is_answered() {
     fs::path root;
     std::atomic<bool> sabotage = true;
@@ -1422,8 +1401,6 @@ void an_uncertain_commit_closes() {
     wal_dead = false;
 }
 
-// Timeouts
-
 void slow_clients_time_out() {
     LoopbackOptions options;
     options.limits.login_timeout = 200ms;
@@ -1483,7 +1460,6 @@ LoopbackOptions with_minimum_rate(Log log = {}) {
     return options;
 }
 
-// Writes until the server closes and returns how long that took.
 std::chrono::milliseconds dribble_until_ended(Raw& peer) {
     const auto start = std::chrono::steady_clock::now();
     while (peer.silent()) { // Waits for 50 ms.
@@ -1594,7 +1570,6 @@ void a_reply_has_one_window() {
     CHECK(lines.take().empty()); // Not a transfer.
 }
 
-// A reply that is on its way arrives whole. Then the session ends.
 void an_ending_session_finishes_its_reply(bool stop) {
     auto options = with_fast_checks();
     options.transports = [](int socket) { return std::make_unique<TricklingTransport>(socket); };
@@ -1646,8 +1621,6 @@ void a_server_wait_pauses_the_window() {
     }
 }
 
-// Accepting
-
 void the_connection_limit_is_not_a_spin() {
     LoopbackOptions options;
     options.limits.connections = 1;
@@ -1685,8 +1658,6 @@ void running_out_of_descriptors_is_not_a_spin() {
     ::close(waiting);
     CHECK(lines.take() == std::vector{"accept a connection: Too many open files"s}); // Once.
 }
-
-// Stopping
 
 Server* interrupted = nullptr;
 
@@ -1731,8 +1702,6 @@ void stop_finishes_complete_submissions() {
     const auto& entries = std::get<ListResult>(page).entries;
     CHECK(entries.size() == 2 && entries[0].filename == "orphan" && entries[1].filename == "whole");
 }
-
-// Transports
 
 // Takes input off the socket in large pieces and hands it out in small ones, as TLS does
 // with its records. Epoll cannot see what it still holds. Reads want to write first once.

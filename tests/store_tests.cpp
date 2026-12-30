@@ -201,7 +201,6 @@ void repair_wal() {
     wal_dead = false;
 }
 
-// A fresh directory for each test, removed afterwards.
 class TempRoot {
 public:
     TempRoot() {
@@ -243,7 +242,6 @@ std::optional<StoreError> begin_error(Store& store, const std::string& name, std
     return error ? std::optional(*error) : std::nullopt;
 }
 
-// Uploads and commits one file and returns its revision ID.
 std::string put(Store& store, const std::string& name, std::string_view content,
                 std::string_view name_space = "alice") {
     auto upload = begin(store, name, content.size(), name_space);
@@ -1448,7 +1446,7 @@ void test_an_uncertain_upload_counts_until_settled() {
     CHECK(object_files(temp.store()).size() == 1);
 }
 
-// The record is visible while the upload is still uncertain. It counts once.
+// The record is visible while the upload is still uncertain.
 void test_a_visible_uncertain_upload_counts_once() {
     TempRoot temp;
     Store store(temp.store(), {}, 3 * Store::file_overhead + 9);
@@ -1466,7 +1464,6 @@ void test_a_visible_uncertain_upload_counts_once() {
     CHECK(content_of(store, "a") == "abc");
 }
 
-// One upload settles all of them, whoever they belong to.
 void test_any_upload_settles_all_uncertain_ones() {
     TempRoot temp;
     std::vector<std::string> lines;

@@ -109,7 +109,7 @@ void result_returns_with_its_ids() {
     CHECK(**done[0].result.get_if<std::unique_ptr<int>>() == 7);
 }
 
-// Far more jobs than threads. Each runs once, and those of one user start in order.
+// Far more jobs than threads.
 void every_job_runs_once_and_in_order() {
     constexpr std::uint64_t jobs = 3'000;
     const char* const users[] = {"alice", "bob", "carol"};
@@ -186,7 +186,7 @@ void a_cancelled_job_comes_back() {
     CHECK(!workers.cancel({1, 3})); // Finished.
 }
 
-// The start of a job and its cancellation race. Exactly one of them wins.
+// The start of a job and its cancellation race.
 void a_job_is_cancelled_or_runs() {
     std::atomic<int> ran = 0;
     int cancelled = 0, completed = 0;
@@ -363,7 +363,6 @@ void shutdown_finishes_held_back_work() {
     CHECK(ran == 100);
 }
 
-// Every operation hands one value to its job and gets it back, over and over.
 void many_operations_all_progress() {
     constexpr std::size_t operations = 24;
     constexpr int jobs_each = 200;

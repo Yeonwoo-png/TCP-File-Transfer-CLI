@@ -217,7 +217,6 @@ struct Server::Loop {
     Ended end_sessions(const std::vector<Identity>* revoked);
     void end_unanswered_sessions();
 
-    // What happens on the loop once a job has finished.
     void on_login_done(Operation& operation, Completion& done);
     void on_checked(Operation& operation, Completion& done);
     void on_list_done(Operation& operation, Completion& done);

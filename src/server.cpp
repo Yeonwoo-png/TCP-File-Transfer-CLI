@@ -260,7 +260,7 @@ void Server::Loop::report_timeout(const Connection& connection) const {
     const auto phase = connection.conversation.phase();
     const bool upload = phase == Phase::upload_body;
     if (!upload && phase != Phase::download_offered && phase != Phase::download_body) {
-        return; // Not a transfer.
+        return;
     }
     const char* const reason = connection.stage == Stage::body    ? "below the minimum rate"
                                : connection.stage == Stage::offer ? "the offer was not answered"

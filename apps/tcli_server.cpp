@@ -1,4 +1,3 @@
-// The server, and the administration of its users.
 #include "failure_log.hpp"
 #include "standard_descriptors.hpp"
 

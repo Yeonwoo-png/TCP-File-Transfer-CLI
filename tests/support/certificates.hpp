@@ -31,7 +31,6 @@ public:
     [[nodiscard]] const std::filesystem::path& file() const { return file_; }
 
     [[nodiscard]] CertificateFiles issue(const CertificateOptions& options = {}) const;
-    // Signed by its own key instead of by this authority.
     [[nodiscard]] CertificateFiles self_signed(const CertificateOptions& options = {}) const;
 
 private:

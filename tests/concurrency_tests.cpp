@@ -34,9 +34,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-// Decisions 011 to 017 on the real server, over loopback TCP. The linker routes the calls
-// below through this file, see CMakeLists.txt, so that a test can hold a worker inside a
-// real disk call and see or delay what passes between the workers and the loop.
+// Decisions 011 to 017, 024 and 025 on the real server, over loopback TCP. The linker routes
+// the calls below through this file, see CMakeLists.txt, so that a test can hold a worker inside
+// a real disk call and see or delay what passes between the workers and the loop.
 
 // With external linkage, as the linker has to find them.
 ssize_t real_read(int, void*, std::size_t) asm("__real_read");
@@ -363,7 +363,6 @@ public:
             return std::make_unique<Counted>(socket, all_.emplace_back(socket));
         };
     }
-    // The connection accepted last.
     Traffic& last() {
         const std::lock_guard lock(mutex_);
         return all_.back();
@@ -398,7 +397,7 @@ struct Setup {
     Log log = {};
 };
 
-// A loopback server whose sockets are counted. Only what a test starts runs on its workers.
+// A loopback server whose sockets are counted.
 class Rig {
 public:
     explicit Rig(Setup setup) : server(prepare(std::move(setup))) {}
@@ -426,7 +425,7 @@ Limits small_limits() {
     Limits limits;
     limits.buffer_size = 1000;
     limits.workers = 4;           // Two for each user.
-    limits.revocation_sweep = 1h; // A sweep is a job too. Only the stress run wants it.
+    limits.revocation_sweep = 1h; // A sweep is a job too. Tests that want one shorten this.
     return limits;
 }
 
@@ -495,7 +494,6 @@ public:
         return expect();
     }
     bool ended() { return !try_take(1); }
-    // The server sent nothing for a moment.
     bool silent() {
         pollfd wait{socket_, POLLIN, 0};
         return ::poll(&wait, 1, 50) == 0;
@@ -871,7 +869,7 @@ void one_users_slow_disk_leaves_the_others_alone() {
         peer->write("alice" + std::string(1'995, 'x'));
     }
     disk_writes.await(2);
-    work_as_client(server, "bob"); // Logs in, uploads and downloads.
+    work_as_client(server, "bob");
     flush_as(server, "bob");
     server.identities.revoke("carol");
     CHECK(idle.ended());
@@ -955,7 +953,6 @@ void held_back_jobs_keep_their_order() {
     CHECK((alice == std::vector{op(0), op(1), op(3), op(2), op(0), op(1), op(3)}));
 }
 
-// A client that left still occupies its user's share until the disk lets go.
 void a_disconnect_does_not_free_the_share() {
     auto limits = small_limits();
     limits.workers = 2;
@@ -1232,8 +1229,6 @@ void a_late_cleanup_spares_the_new_upload() {
     fresh.expect_file("a", bytes);
 }
 
-// Everything at once
-
 // Many clients mix every operation, leave at random and lose their access at random. The
 // size of a file is unique and decides its bytes, so anyone can check what they receive.
 class Stress {
@@ -1399,7 +1394,6 @@ private:
         }
     }
 
-    // One exchange that ends early in one way or another.
     template <class Pick>
     void misbehave(Raw& peer, const std::string& user, const std::string& name, unsigned action,
                    const Pick& pick) {

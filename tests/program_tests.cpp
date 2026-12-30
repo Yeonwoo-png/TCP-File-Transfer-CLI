@@ -57,7 +57,6 @@ std::string frame(const Message& message) {
     return std::get<std::string>(encode(message));
 }
 
-// One accepted connection.
 class Peer {
 public:
     explicit Peer(std::unique_ptr<Transport> transport) : transport_(std::move(transport)) {}

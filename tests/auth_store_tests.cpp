@@ -130,7 +130,6 @@ private:
 
 constexpr int batch = 20;
 
-// What a spawned process does.
 int run_child(const std::string& command, const std::string& file, const std::string& name) {
     AuthStore store(file);
     if (command == "revoke-and-die") {
@@ -443,7 +442,6 @@ void a_lost_database_is_not_replaced() {
     CHECK(user_of(existing, token) == "alice");
 }
 
-// Many processes creating the same file at once must all succeed.
 void creation_can_race() {
     for (int round = 0; round < 10; ++round) {
         const Directory directory;
@@ -483,7 +481,6 @@ int main(int argc, char** argv) {
         TEST(creation_can_race),
 #undef TEST
     };
-    // An argument selects one test.
     for (const auto& [name, run] : tests) {
         if (argc < 2 || name == argv[1]) {
             run();

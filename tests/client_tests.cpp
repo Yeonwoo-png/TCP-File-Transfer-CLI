@@ -169,7 +169,6 @@ public:
         }
     }
 
-    // True if the client sent nothing for a moment.
     bool silent() {
         pollfd wait{socket_.fd, POLLIN, 0};
         return poll(&wait, 1, 50) == 0;
@@ -385,7 +384,6 @@ void disconnect_says_goodbye() {
     CHECK(fails_locally(session->list_page(), "not_ready"));
 }
 
-// A directory of its own, removed with everything in it.
 struct TempDir {
     fs::path path;
     TempDir() {
@@ -679,7 +677,6 @@ bool is(const DownloadOutcome& outcome, DownloadOutcome::Kind kind, std::string_
     return outcome.kind == kind && outcome.code == code;
 }
 
-// Offer a file and wait for the client's READY.
 void offer(Peer& peer, const FileInfo& info) {
     CHECK(peer.expect() == Message{Download{info.filename}});
     peer.reply(info);
@@ -730,7 +727,6 @@ void refused_download_keeps_the_session() {
     CHECK(lists_nothing(*session));
 }
 
-// Decline with CANCEL before any payload, and keep the session.
 void declines(const fs::path& destination, std::string_view code, std::uint64_t size = 3) {
     Session session([&](Peer& peer) {
         (void)peer.expect();
