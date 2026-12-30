@@ -1,5 +1,6 @@
 // The server, and the administration of its users.
 #include "failure_log.hpp"
+#include "standard_descriptors.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -387,6 +388,9 @@ int manage_users(Arguments& arguments) {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (!occupy_standard_descriptors()) {
+        return 1;
+    }
     if (std::any_of(argv + 1, argv + argc,
                     [](std::string_view word) { return word == "--help"; })) {
         std::cout << usage;

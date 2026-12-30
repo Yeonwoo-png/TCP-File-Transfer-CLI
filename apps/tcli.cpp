@@ -1,5 +1,6 @@
 // The interactive client.
 #include "connect.hpp"
+#include "standard_descriptors.hpp"
 
 #include <algorithm>
 #include <array>
@@ -531,6 +532,9 @@ int run(const std::vector<std::string>& arguments) {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (!occupy_standard_descriptors()) {
+        return 1;
+    }
     const std::vector<std::string> arguments(argv + 1, argv + argc);
     if (std::ranges::find(arguments, "--help") != arguments.end()) {
         std::cout << usage << "\nCommands:\n" << commands;

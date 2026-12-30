@@ -147,6 +147,7 @@ private:
 std::string client_program;
 
 struct Setup {
+    int closed = -1;     // A standard descriptor that the client starts without.
     fs::path input = {}; // Read instead of the commands.
 };
 
@@ -166,6 +167,9 @@ public:
         CHECK(posix_spawn_file_actions_addopen(&files, 1, output_.c_str(),
                                                O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0600) == 0);
         CHECK(posix_spawn_file_actions_adddup2(&files, 1, 2) == 0);
+        if (setup.closed >= 0) {
+            CHECK(posix_spawn_file_actions_addclose(&files, setup.closed) == 0);
+        }
         std::vector<std::string> arguments = {client_program, "--ca", server.authority(),
                                               "127.0.0.1", server.port()};
         std::vector<char*> raw;
@@ -314,6 +318,31 @@ void only_its_revision_confirms_an_unknown_upload() {
     CHECK(confirms(own) && !stays_unknown(own));
 }
 
+// A socket or an eventfd would otherwise take the number and receive the messages.
+void missing_standard_descriptors_are_harmless() {
+    const ScriptedServer server;
+    const auto run = [&](int closed) {
+        Program client(server, "list\nlist\n", {.closed = closed});
+        auto peer = server.accept();
+        peer.log_in();
+        if (closed == STDOUT_FILENO) {
+            CHECK(std::holds_alternative<List>(peer.expect()));
+            // Cannot be shown. The line has 8 bytes, which an eventfd in this place would accept.
+            peer.reply(ListResult{{{"ab", 3, "r1"}}});
+        } else if (closed == STDERR_FILENO) {
+            CHECK(std::holds_alternative<List>(peer.expect()));
+            peer.reply(ErrorReply{"NOT_FOUND"});
+            CHECK(std::holds_alternative<List>(peer.expect())); // The message cancelled nothing.
+            peer.reply(ListResult{});
+        }
+        (void)client.finish();
+        return client.exit_status();
+    };
+    CHECK(run(STDIN_FILENO) == 1);
+    CHECK(run(STDOUT_FILENO) == 1);
+    CHECK(run(STDERR_FILENO) == 1);
+}
+
 void unreadable_input_is_a_failure() {
     const ScriptedServer server;
     const auto status_with = [&](const Setup& setup) {
@@ -336,5 +365,6 @@ int main(int argc, char** argv) {
     a_server_cannot_control_the_terminal();
     a_revision_cannot_control_the_terminal();
     only_its_revision_confirms_an_unknown_upload();
+    missing_standard_descriptors_are_harmless();
     unreadable_input_is_a_failure();
 }

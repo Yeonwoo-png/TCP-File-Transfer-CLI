@@ -309,6 +309,8 @@ check "a full output is an error" [ $? = 1 ]
 check "a token that cannot be printed is an error" [ $? = 1 ]
 check "which does not hold the token" bash -c '! grep -qE "[0-9a-f]{64}" log'
 check "but says how to get another" has "user replace-token dave" log
+"$bin/tcli-server" user replace-token dave --data data >&- 2>log
+check "a token without an output is an error too" [ $? = 1 ]
 
 # A replaced token. The old and the new session belong to the same user.
 
