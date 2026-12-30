@@ -17,6 +17,25 @@ endif()
 # For this project's own code. Configure with -DCMAKE_COMPILE_WARNING_AS_ERROR=ON to enforce them.
 add_compile_options(-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
 
+# Hardening that not every distribution's compiler enables by itself.
+include(CheckCXXCompilerFlag)
+include(CheckPIESupported)
+check_pie_supported()
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+add_compile_definitions(_GLIBCXX_ASSERTIONS)
+add_compile_options(-fstack-protector-strong)
+check_cxx_compiler_flag(-fstack-clash-protection HAS_STACK_CLASH_PROTECTION)
+if(HAS_STACK_CLASH_PROTECTION)
+    add_compile_options(-fstack-clash-protection)
+endif()
+# It needs an optimized build. Level 3 needs GCC 12.
+set(fortify_level 3)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 12)
+    set(fortify_level 2)
+endif()
+add_compile_options("$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-U_FORTIFY_SOURCE;-D_FORTIFY_SOURCE=${fortify_level}>")
+add_link_options(-Wl,-z,relro,-z,now)
+
 find_package(OpenSSL 3.0 REQUIRED)
 find_package(SQLite3 3.37 REQUIRED)
 # CMake 4.3 renamed the target.
