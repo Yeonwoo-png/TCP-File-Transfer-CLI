@@ -79,6 +79,8 @@ target_link_libraries(tcli PRIVATE tcli_client tcli_tls Threads::Threads)
 add_executable(tcli-server apps/tcli_server.cpp apps/failure_log.cpp)
 target_link_libraries(tcli-server PRIVATE tcli_server tcli_auth tcli_tls)
 
+install(TARGETS tcli tcli-server)
+
 add_executable(tcli-bench EXCLUDE_FROM_ALL tools/tcli_bench.cpp apps/connect.cpp)
 target_link_libraries(tcli-bench PRIVATE tcli_client tcli_tls Threads::Threads)
 
