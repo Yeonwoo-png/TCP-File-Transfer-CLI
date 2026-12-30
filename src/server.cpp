@@ -73,9 +73,9 @@ Server::Loop::Loop(int listening_socket, TransportFactory factory, Identities& u
       transports(std::move(factory)), identities(users), store(files), limits(std::move(limit)),
       log(std::move(sink)), min_progress(progress_in(limits)),
       // The user database answers one lookup at a time, so a second thread would only wait.
-      identity_jobs(1, SIZE_MAX, limits),
-      storage_jobs(limits.workers, std::max<std::size_t>(limits.workers / 2, 1), limits),
-      next_id(first_id), scratch(scratch_size), next_sweep(Clock::now() + limits.revocation_sweep) {
+      identity_jobs(1, 1),
+      storage_jobs(limits.workers, std::max<std::size_t>(limits.workers / 2, 1)), next_id(first_id),
+      scratch(scratch_size), next_sweep(Clock::now() + limits.revocation_sweep) {
     const auto zero = std::chrono::milliseconds(0);
     if (!transports || limits.buffer_size == 0 || limits.transfers == 0 ||
         limits.transfers_per_user == 0 || limits.connections_per_address == 0 ||
@@ -87,8 +87,8 @@ Server::Loop::Loop(int listening_socket, TransportFactory factory, Identities& u
     const int flags = checked_fd(::fcntl(listener.get(), F_GETFL), "listening socket");
     checked_fd(::fcntl(listener.get(), F_SETFL, flags | O_NONBLOCK), "listening socket");
     add(epoll.get(), stop_event.get(), stop_key);
-    add(epoll.get(), storage_jobs.workers.event_fd(), storage_key);
-    add(epoll.get(), identity_jobs.workers.event_fd(), identity_key);
+    add(epoll.get(), storage_jobs.event_fd(), storage_key);
+    add(epoll.get(), identity_jobs.event_fd(), identity_key);
 }
 
 void Server::Loop::run() {
@@ -132,8 +132,6 @@ void Server::Loop::run() {
         if (now >= next_job_check) {
             report_slow_jobs();
         }
-        submit_deferred(identity_jobs);
-        submit_deferred(storage_jobs);
         update_accepting();
     }
 }

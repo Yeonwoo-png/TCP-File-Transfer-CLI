@@ -5,12 +5,13 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <exception>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <stop_token>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -65,9 +66,6 @@ public:
         requires(!std::same_as<F, Work> && std::invocable<F&>)
     Work(F function) : held_(std::make_unique<Holder<F>>(std::move(function))) {}
 
-    // False after the work was submitted or moved away.
-    [[nodiscard]] explicit operator bool() const { return held_ != nullptr; }
-
 private:
     friend class Workers;
 
@@ -92,40 +90,27 @@ private:
     std::unique_ptr<Base> held_;
 };
 
-// The one terminal outcome of an accepted job. Destroying it settles the job, so a stale
-// result needs no special handling. Destroy it on the loop thread and before its Workers.
-class Completion {
-public:
+// The one outcome of a job that ran.
+struct Completion {
     JobId id;
-
-private:
-    friend class Workers;
-
-    struct Release {
-        void operator()(std::size_t* reserved) const noexcept { --*reserved; }
-    };
-    using Slot = std::unique_ptr<std::size_t, Release>;
-
-    Completion(JobId job, Slot slot) : id(job), slot_(std::move(slot)) {}
-
-    // Declared before the outcome, so the slot is freed after the resources it accounts for.
-    Slot slot_;
-
-public:
     std::exception_ptr error; // Set when the job threw. The result is then empty.
     Result result;
 };
 
-// Runs blocking jobs for one event loop thread, which alone may call these functions.
+// Runs blocking jobs for one event loop thread, which alone may call these functions. Jobs
+// that cannot run yet wait here, without a limit: the caller bounds them, by having at most
+// one job for each thing it works on.
+//
 // Register event_fd() for level-triggered input. It becomes readable when results are
-// published and when a full job queue gains space, and one wakeup can mean both. On each,
-// handle take_completions() and then retry deferred submissions.
+// published. Then handle take_completions().
 class Workers {
 public:
-    // Every count must be positive. Throws std::invalid_argument or std::system_error.
-    Workers(std::size_t threads, std::size_t queue_capacity, std::size_t completion_capacity);
+    // At most `share` jobs of one user run at once, so that slow work for one leaves the other
+    // threads to the rest. Both must be positive.
+    // Throws std::invalid_argument or std::system_error.
+    Workers(std::size_t threads, std::size_t share);
 
-    // Finishes queued and running jobs, then joins. Results nobody took are destroyed.
+    // Finishes waiting and running jobs, then joins. Results nobody took are destroyed.
     ~Workers() = default;
 
     Workers(const Workers&) = delete;
@@ -133,20 +118,19 @@ public:
 
     [[nodiscard]] int event_fd() const { return event_.fd.get(); }
 
-    // Never waits. On false nothing is reserved and the work is still the caller's: retry
-    // after the next wakeup or settlement. Settling does not signal event_fd().
-    // Throws std::invalid_argument for work that was already submitted.
-    [[nodiscard]] bool try_submit(JobId id, Work& work);
+    // Never waits. The oldest job runs first, but jobs of a user at the share let others pass.
+    void submit(JobId id, std::string user, Work work);
+
+    // Takes back a job that has not started, with everything it owns. Empty when it is too
+    // late: then the job finishes and its completion follows, or was already taken.
+    [[nodiscard]] std::optional<Work> cancel(JobId id);
 
     // Clears the wakeup, then returns every published result in completion order.
-    [[nodiscard]] std::vector<Completion> take_completions();
+    [[nodiscard]] std::list<Completion> take_completions();
 
     // How many jobs have been running for at least this long and were not counted before.
-    // Time in the queue does not count.
+    // Time spent waiting does not count.
     [[nodiscard]] std::size_t count_overdue(std::chrono::steady_clock::duration age);
-
-    // Frees the job's completion slot. Letting the completion go out of scope does the same.
-    static void settle(Completion completion) { static_cast<void>(completion); }
 
 private:
     struct Event {
@@ -157,29 +141,32 @@ private:
 
         FileDescriptor fd;
     };
+    // Jobs and completions move between lists as nodes, so nothing after submit can run out
+    // of memory and lose a result.
     struct Job {
         JobId id;
-        Completion::Slot slot;
+        std::string user;
         Work work;
+        std::list<Completion> outcome; // One, allocated in advance.
     };
 
     // What one thread is doing. Guarded by the mutex.
     struct Activity {
         std::optional<std::chrono::steady_clock::time_point> since; // Empty while idle.
         bool counted = false;
+        std::string user;
     };
 
-    std::optional<Job> next(const std::stop_token& stop, Activity& activity);
+    [[nodiscard]] std::list<Job>::iterator next_allowed();
+    [[nodiscard]] std::list<Job> next(const std::stop_token& stop, Activity& activity);
     void run(const std::stop_token& stop, Activity& activity);
 
-    const std::size_t queue_capacity_;
-    const std::size_t completion_capacity_;
-    std::size_t reserved_ = 0; // Loop thread only. Workers move slots but never release them.
+    const std::size_t share_;
     Event event_;
     std::mutex mutex_;
     std::condition_variable_any work_ready_;
-    std::deque<Job> queue_;
-    std::vector<Completion> completed_;
+    std::list<Job> waiting_; // Oldest first.
+    std::list<Completion> completed_;
     std::vector<Activity> activities_;  // One for each thread. Never resized.
     std::vector<std::jthread> threads_; // Last, so destruction joins before anything else goes.
 };

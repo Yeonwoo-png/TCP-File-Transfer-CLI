@@ -1,6 +1,6 @@
 # TCP Transfer CLI — decision log
 
-Decisions 001–018 remain in force. On 17 December 2026 the owner approved [P1](PROTOCOL.md) and [P2–P3](ARCHITECTURE.md) with two clarifications. Decision 007 takes precedence over STORE_FAILED on any digest mismatch. Under decision 003, every pending write must complete successfully before final verification and publication. On 21 December 2026 the owner approved decision 018, which changes the codec interface and the ERROR code for a field of the wrong JSON type. Frame bytes are unchanged. Decision 019 is deferred and changes nothing yet. On 29 December 2026 the owner approved decision 020, which changes recovery in P2. On the same day the owner approved decisions 021–024, which change timeouts, revocation, the space one user can take and the worker queue of decision 014.
+Decisions 001–018 remain in force, except where a later decision replaces them. On 17 December 2026 the owner approved [P1](PROTOCOL.md) and [P2–P3](ARCHITECTURE.md) with two clarifications. Decision 007 takes precedence over STORE_FAILED on any digest mismatch. Under decision 003, every pending write must complete successfully before final verification and publication. On 21 December 2026 the owner approved decision 018, which changes the codec interface and the ERROR code for a field of the wrong JSON type. Frame bytes are unchanged. Decision 019 is deferred and changes nothing yet. On 29 December 2026 the owner approved decision 020, which changes recovery in P2. On the same day the owner approved decisions 021–024, which change timeouts, revocation, the space one user can take and the worker queue of decision 014. Later that day the owner approved amendments to decisions 022–024 and decision 025, which replaces decision 016 and the queue limit of decision 014.
 
 ## 001 · Create-only uploads in the first milestone
 
@@ -214,7 +214,9 @@ Do not queue the request, allocate payload buffers or retain a filename reservat
 
 ## 014 · Shared bounded FIFO worker queue
 
-**Accepted · 16 December 2026. Amended by decision 024 · 29 December 2026**
+**Accepted · 16 December 2026. Amended by decisions 024 and 025 · 29 December 2026**
+
+The queue limit and the deferral rules are replaced by [decision 025](#025--keep-waiting-jobs-in-one-list). One job per transfer, and no I/O under the mutex, remain.
 
 All workers draw jobs from one bounded FIFO queue. A mutex protects the queue and idle workers wait on a condition variable. Workers remove jobs in enqueue order, release the mutex before doing I/O and leave all client socket operations to the event loop. Several workers can finish in a different order.
 
@@ -230,7 +232,9 @@ When the queue fills, the event loop defers submission for admitted transfers an
 
 ## 015 · Wake the event loop with eventfd
 
-**Accepted · 16 December 2026**
+**Accepted · 16 December 2026. Amended by decision 025 · 29 December 2026**
+
+Workers no longer signal free queue space, because submissions never wait for it. The rules for results remain.
 
 Register a shared Linux eventfd with epoll. Workers publish results to a synchronized completion queue before signaling eventfd. Workers also signal when removing a job changes the work queue from full to having space, so deferred work can resume before the job finishes.
 
@@ -244,7 +248,9 @@ On wakeup, the event loop reads eventfd, checks the completion queue and retries
 
 ## 016 · Reserve completion capacity before dispatch
 
-**Accepted · 16 December 2026**
+**Replaced by decision 025 · 29 December 2026. Accepted · 16 December 2026**
+
+Replaced by [decision 025](#025--keep-waiting-jobs-in-one-list). A result that no longer needs a reply still has to be cleaned up exactly once.
 
 Reserve one completion slot before making a job visible to workers. Each admitted job has room for one terminal result, including failure or cancellation. When no slot is free, defer dispatch fairly and continue servicing the event loop. Workers never need to wait for space to report a result.
 
@@ -421,7 +427,7 @@ The server used to compare only the total of all promised space with the free sp
 All jobs used to share one queue and four workers, and each transfer can have one job in progress. One user's eight transfers could occupy every worker with slow disk work. Others could then neither log in nor start a request, and revocations were not noticed. The standard is that of decision 021.
 
 - **Identity jobs have their own queue** with one thread. These are logins, the regular check for revocations and the check of the user before every request. They read only the user database.
-- **The user first.** *(Amended.)* Every request first runs an identity job. Only if the user is allowed does the server look for a free slot, and only then does a storage job start. Storage jobs no longer read the user database, so a slow one cannot occupy the storage workers. The check is older when the storage job runs. The rule in decision 022 covers a revocation in between.
+- **The user first.** *(Amended.)* Every request first runs an identity job. Only if the user is allowed does the server look for a free slot, and only then does a storage job start. Storage jobs no longer read the user database, so a slow one cannot occupy the storage workers. The check is older when the storage job runs. The rule in decision 022 covers a revocation in between. [Decision 025](#025--keep-waiting-jobs-in-one-list) now defines the order of jobs and what counts toward the share.
 - **Storage jobs of one user** run on at most half of the workers, rounded down but at least one. This includes admission, LIST, and the publication and cleanup of transfers whose client has gone. The default number of workers rises from 4 to 8, so one user can still occupy four.
 - **Order.** The event loop holds back jobs of a user who is at the limit and starts the oldest job of a user who is not. Each user's jobs keep their order. Holding a job back counts as a server wait under decision 021.
 - **Login limit.** Waiting for the login check still counts toward the 10 seconds. That limit protects the server from connections that have not logged in, so it does not follow the rule for server waits.
@@ -444,3 +450,27 @@ This amends decision 014, which put all jobs in one first-in, first-out queue. I
 - Run the benchmark before and after on the same machine, with a second user for the LIST requests. Upload and download throughput stay within 10 percent. Otherwise return to the owner before changing the share or the number of workers.
 - Hold every user lookup while an admitted upload finishes. It is published and answered.
 - Revoke a user, then request a transfer. The user gets FORBIDDEN and never holds a slot.
+
+## 025 · Keep waiting jobs in one list
+
+**Accepted · 29 December 2026. Replaces the queue limit of decision 014 and all of decision 016. Amends decisions 015 and 024.**
+
+Decision 014 limited the queue to 64 jobs and decision 016 limited unfinished results to 128. A job that did not fit waited in the event loop instead, in a list without a limit. So the two limits moved waiting jobs without reducing them, and needed a refusal, a retry and an extra wakeup. The limit per user from decision 024 was applied outside the module that runs the jobs.
+
+- **One list.** `Workers` holds every waiting job of its pool and accepts every submission. The identity thread and the storage workers each have their own list.
+- **What bounds it.** An operation has at most one job, waiting, running or finished but not yet handled. Every connection has at most one operation. An operation without a connection is a transfer, the regular check for revocations, or a job that was running when its client left. So connections, transfers and threads bound the lists, and no separate capacity is needed.
+- **Share.** A free storage worker takes the oldest job of a user who has fewer jobs running than the share allows. Only running jobs count, and a job stops counting as soon as it ends.
+- **Cancellation.** A job that has not started can be cancelled. It then never runs, and what it owned is released by a cleanup job. A job that has started always finishes. The jobs of an upload that the server has read completely are never cancelled because its client left.
+- **Results.** Room for the result is set aside at submission, so a worker can always report it. The eventfd signals results only.
+
+**Reasoning.** The rule of one job per operation already limited memory. Limits that hand their overflow to an unlimited list add states to test, not protection. With the share inside `Workers`, it can be tested without a server.
+
+**Tradeoff.** The bound now depends on the event loop keeping its rule, so a test has to watch it. Choosing a job can mean passing over every waiting job of users at their limit, at most a few hundred with the default limits.
+
+**Acceptance criteria**
+
+- Submit far more jobs than there are workers. Each runs exactly once, and each user's jobs start in order.
+- Let one user fill the share. That user's next job starts when one ends, even if the event loop has not handled the result yet. Other users' jobs pass meanwhile.
+- Race cancellation against the start of a job. It is either cancelled or runs, never both.
+- Connect, request and disconnect repeatedly while the disk is held. The number of jobs stays within the bound.
+- Run the benchmark against commit f3e8541. Upload and download throughput stay within 10 percent. Otherwise return to the owner.

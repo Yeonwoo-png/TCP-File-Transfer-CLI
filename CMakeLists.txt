@@ -140,9 +140,10 @@ if(BUILD_TESTING)
     add_executable(concurrency_tests tests/concurrency_tests.cpp)
     target_link_libraries(concurrency_tests PRIVATE tcli_test_server)
     target_link_options(concurrency_tests PRIVATE
-        -Wl,--wrap=read,--wrap=write,--wrap=eventfd_write
-        -Wl,--wrap=_ZN4tcli7Workers10try_submitENS_5JobIdERNS_4WorkE
-        -Wl,--wrap=_ZN4tcli7Workers16take_completionsEv)
+        -Wl,--wrap=read,--wrap=write
+        -Wl,--wrap=_ZN4tcli7Workers6submitENS_5JobIdENSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEENS_4WorkE
+        -Wl,--wrap=_ZN4tcli7Workers6cancelENS_5JobIdE
+        -Wl,--wrap=_ZN4tcli7Workers16take_completionsB5cxx11Ev)
     add_test(NAME concurrency_tests COMMAND concurrency_tests)
     set_tests_properties(concurrency_tests PROPERTIES TIMEOUT 180)
 endif()

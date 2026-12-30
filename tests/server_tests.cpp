@@ -892,12 +892,10 @@ void a_failed_allocation_gives_everything_back() {
     CHECK(std::holds_alternative<FileInfo>(peer.ask(Download{"a"})));
 }
 
-// One worker, one queued job and one completion. Most jobs are refused at first.
-void deferred_jobs_all_run() {
+// Most jobs wait for the only worker.
+void waiting_jobs_all_run() {
     LoopbackOptions options;
     options.limits.workers = 1;
-    options.limits.queued_jobs = 1;
-    options.limits.completions = 1;
     options.limits.buffer_size = 1000;
     Loopback server(std::move(options));
     Files files;
@@ -918,12 +916,10 @@ void deferred_jobs_all_run() {
     CHECK(now.transfers == 0 && now.payload_buffers == 0 && now.peak_payload_buffers <= 16);
 }
 
-// The transfer's job was refused, then the client left. The job must not run later.
-void a_cancelled_deferred_job_never_runs() {
+// The transfer's job was waiting when the client left. The job must not run later.
+void a_cancelled_job_never_runs() {
     LoopbackOptions options;
     options.limits.workers = 1;
-    options.limits.queued_jobs = 1;
-    options.limits.completions = 1;
     Loopback server(std::move(options));
     Raw peer(server, "alice"), uploader(server, "alice");
     (void)uploader.start_upload("b", 3);
@@ -933,7 +929,7 @@ void a_cancelled_deferred_job_never_runs() {
         peer.write(frame(Upload{"a", 3}));
         server.await([](const ServerStats& now) { return now.transfers == 2; });
         peer.close();
-        uploader.write("abc"); // Its write is deferred with the staged file inside.
+        uploader.write("abc"); // Its write waits with the staged file inside.
         CHECK(uploader.silent());
         uploader.close();
         server.await([](const ServerStats& now) { return now.connections == 1; });
@@ -946,12 +942,10 @@ void a_cancelled_deferred_job_never_runs() {
     (void)fresh.start_upload("b", 3);
 }
 
-// Both jobs of a complete upload are refused at first. Losing the client does not cancel them.
-void a_complete_upload_survives_deferral() {
+// The write of a complete upload still waits. Losing the client does not cancel it.
+void a_waiting_complete_upload_is_not_cancelled() {
     LoopbackOptions options;
     options.limits.workers = 1;
-    options.limits.queued_jobs = 1;
-    options.limits.completions = 1;
     Loopback server(std::move(options));
     Raw peer(server, "alice");
     const auto revision = peer.start_upload("a", 3);
@@ -1961,9 +1955,9 @@ int main() {
     addresses_are_grouped_by_who_controls_them();
     failures_are_logged_and_refusals_are_not();
     a_failed_allocation_gives_everything_back();
-    deferred_jobs_all_run();
-    a_cancelled_deferred_job_never_runs();
-    a_complete_upload_survives_deferral();
+    waiting_jobs_all_run();
+    a_cancelled_job_never_runs();
+    a_waiting_complete_upload_is_not_cancelled();
 
     a_revoked_user_is_refused_first();
     a_revocation_ends_sessions_and_transfers(false);

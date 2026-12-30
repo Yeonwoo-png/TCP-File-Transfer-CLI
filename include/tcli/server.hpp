@@ -21,8 +21,6 @@ struct Limits {
     std::size_t connections = 256;
     std::size_t connections_per_address = 32; // In IPv6, per network of 64 bits.
     std::uint64_t max_file_size = std::uint64_t{10} << 30;
-    std::size_t queued_jobs = 64;
-    std::size_t completions = 128;
     std::chrono::milliseconds login_timeout{10'000}; // From accept to the end of login.
     std::chrono::milliseconds idle_timeout{300'000};
     // One window. A client gets one for each step of an exchange, and another each time it has

@@ -36,6 +36,10 @@ _Avoid_: Task, disk job
 One piece of work that only asks who a user is or whether they are still allowed.
 _Avoid_: Auth job, login job
 
+**Share**:
+The number of storage jobs one user may have running at once.
+_Avoid_: Quota, slot
+
 ### Storage
 
 **Promised space**:

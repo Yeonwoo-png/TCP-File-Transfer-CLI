@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <list>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -40,18 +41,19 @@
 // With external linkage, as the linker has to find them.
 ssize_t real_read(int, void*, std::size_t) asm("__real_read");
 ssize_t real_write(int, const void*, std::size_t) asm("__real_write");
-int real_signal(int, eventfd_t) asm("__real_eventfd_write");
-bool real_submit(tcli::Workers&, tcli::JobId,
-                 tcli::Work&) asm("__real__ZN4tcli7Workers10try_submitENS_5JobIdERNS_4WorkE");
-std::vector<tcli::Completion>
-real_take(tcli::Workers&) asm("__real__ZN4tcli7Workers16take_completionsEv");
+#define SUBMIT                                                                                     \
+    "_ZN4tcli7Workers6submitENS_5JobIdENSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEENS_"    \
+    "4WorkE"
+#define CANCEL "_ZN4tcli7Workers6cancelENS_5JobIdE"
+#define TAKE "_ZN4tcli7Workers16take_completionsB5cxx11Ev"
+void real_submit(tcli::Workers&, tcli::JobId, std::string, tcli::Work) asm("__real_" SUBMIT);
+std::optional<tcli::Work> real_cancel(tcli::Workers&, tcli::JobId) asm("__real_" CANCEL);
+std::list<tcli::Completion> real_take(tcli::Workers&) asm("__real_" TAKE);
 ssize_t wrapped_read(int, void*, std::size_t) asm("__wrap_read");
 ssize_t wrapped_write(int, const void*, std::size_t) asm("__wrap_write");
-int wrapped_signal(int, eventfd_t) asm("__wrap_eventfd_write");
-bool wrapped_submit(tcli::Workers&, tcli::JobId,
-                    tcli::Work&) asm("__wrap__ZN4tcli7Workers10try_submitENS_5JobIdERNS_4WorkE");
-std::vector<tcli::Completion>
-wrapped_take(tcli::Workers&) asm("__wrap__ZN4tcli7Workers16take_completionsEv");
+void wrapped_submit(tcli::Workers&, tcli::JobId, std::string, tcli::Work) asm("__wrap_" SUBMIT);
+std::optional<tcli::Work> wrapped_cancel(tcli::Workers&, tcli::JobId) asm("__wrap_" CANCEL);
+std::list<tcli::Completion> wrapped_take(tcli::Workers&) asm("__wrap_" TAKE);
 
 namespace {
 
@@ -110,13 +112,9 @@ HeldDisk& disk_writes = *new HeldDisk;
 HeldDisk& disk_reads = *new HeldDisk;
 std::atomic<std::uint64_t> disk_bytes_read = 0;
 
-// Once armed, the next worker to signal the loop stops right after doing so.
-Gate& after_signal = *new Gate;
-std::atomic<bool> hold_after_signal = false;
-
 // Sits between the loop and both of its pools of workers. It checks every server for two
 // rules: one job per operation at a time, and in each pool no more unfinished jobs than
-// completion slots.
+// connections, transfers and threads account for.
 class Dispatch {
     template <class F>
     auto locked(F action) {
@@ -125,44 +123,49 @@ class Dispatch {
     }
 
 public:
-    void reset(std::size_t capacity) {
+    void reset(const Limits& limits) {
         const std::lock_guard lock(mutex_);
         CHECK(withheld_.empty() && !withholding_ && forged_.empty());
         pools_.clear();
-        capacity_ = capacity;
+        capacity_ = limits.connections + limits.transfers + limits.workers + 1;
         outstanding_.clear();
-        accepted_.clear();
+        submitted_.clear();
         order_.clear();
-        refused_.clear();
         taken_.clear();
         latest_ = {};
     }
 
-    bool submit(Workers& workers, JobId id, Work& work) {
+    void submit(Workers& workers, JobId id, std::string user, Work work) {
         // Locked throughout, so that the job cannot finish before it is counted.
         const std::lock_guard lock(mutex_);
-        const bool accepted = real_submit(workers, id, work);
+        real_submit(workers, id, std::move(user), std::move(work));
         latest_ = id;
-        ++(accepted ? accepted_ : refused_)[id.operation];
-        if (accepted) {
-            CHECK(outstanding_.insert(id.operation).second);
-            CHECK(++pools_[&workers] <= capacity_);
-            order_.push_back(id.operation);
-        }
+        ++submitted_[id.operation];
+        CHECK(outstanding_.insert(id.operation).second);
+        CHECK(++pools_[&workers] <= capacity_);
         changed_.notify_all();
-        return accepted;
     }
 
-    std::vector<Completion> take(Workers& workers) {
+    std::optional<Work> cancel(Workers& workers, JobId id) {
+        const std::lock_guard lock(mutex_);
+        auto work = real_cancel(workers, id);
+        if (work) {
+            CHECK(outstanding_.erase(id.operation) == 1);
+            --pools_[&workers];
+            changed_.notify_all();
+        }
+        return work;
+    }
+
+    std::list<Completion> take(Workers& workers) {
         auto fresh = real_take(workers);
         const std::lock_guard lock(mutex_);
         auto& unfinished = pools_[&workers];
         for (const auto& id : std::exchange(forged_, {})) {
-            Work nothing = [] {};
-            CHECK(real_submit(workers, id, nothing));
+            real_submit(workers, id, "", [] {});
             forged_running_.push_back(id);
         }
-        std::vector<Completion> all;
+        std::list<Completion> all;
         if (delivering_ && withheld_by_ == &workers) {
             delivering_ = false;
             all = std::exchange(withheld_, {});
@@ -185,38 +188,43 @@ public:
                 CHECK(outstanding_.erase(done.id.operation) == 1);
                 --unfinished;
                 ++taken_[done.id.operation];
+                order_.push_back(done.id.operation);
             }
         }
         changed_.notify_all();
         return all;
     }
 
-    // The last job the loop tried to submit. Right after the reply to a request that ran
+    // The last job the loop submitted. Right after the reply to a request that ran
     // alone, this identifies the request's operation.
     JobId latest() {
         return locked([&] { return latest_; });
     }
-    int accepted(const JobId& id) {
-        return locked([&] { return accepted_[id.operation]; });
+    int submitted(const JobId& id) {
+        return locked([&] { return submitted_[id.operation]; });
     }
-    // The operations of all accepted jobs, in order.
+    // The operations of all results the loop took, in order.
     std::vector<std::uint64_t> order() {
         return locked([&] { return order_; });
     }
-    int refused(const JobId& id) {
-        return locked([&] { return refused_[id.operation]; });
+    // Jobs waiting, running or not handled yet, in both pools.
+    std::size_t unfinished() {
+        return locked([&] { return outstanding_.size(); });
     }
     int taken(const JobId& id) {
         return locked([&] { return taken_[id.operation]; });
     }
-    void await_accepted(const JobId& id, int count) {
-        await([&] { return accepted_[id.operation] >= count; });
-    }
-    void await_refused(const JobId& id, int count) {
-        await([&] { return refused_[id.operation] >= count; });
+    void await_submitted(const JobId& id, int count) {
+        await([&] { return submitted_[id.operation] >= count; });
     }
     void await_taken(const JobId& id, int count) {
         await([&] { return taken_[id.operation] >= count; });
+    }
+    // Waits until the next request was checked and handed on.
+    void await_storage_job_after(const JobId& before) {
+        await([&] {
+            return latest_.operation != before.operation && submitted_[latest_.operation] == 2;
+        });
     }
     void await_no_jobs() {
         await([&] { return outstanding_.empty(); });
@@ -261,7 +269,7 @@ private:
     void wake() {
         const std::lock_guard lock(mutex_);
         for (const auto& [workers, unfinished] : pools_) {
-            CHECK(real_signal(workers->event_fd(), 1) == 0);
+            CHECK(::eventfd_write(workers->event_fd(), 1) == 0);
         }
     }
     void await(const std::function<bool()>& condition) {
@@ -274,13 +282,13 @@ private:
     std::map<Workers*, std::size_t> pools_; // With their unfinished jobs.
     std::size_t capacity_ = 0;
     std::set<std::uint64_t> outstanding_;
-    std::map<std::uint64_t, int> accepted_, refused_, taken_;
+    std::map<std::uint64_t, int> submitted_, taken_;
     std::vector<std::uint64_t> order_;
     JobId latest_{};
     std::optional<std::uint64_t> withholding_;
     bool delivering_ = false;
     Workers* withheld_by_ = nullptr;
-    std::vector<Completion> withheld_; // Used by the loop thread only, like its Workers.
+    std::list<Completion> withheld_; // Used by the loop thread only, like its Workers.
     std::vector<JobId> forged_, forged_running_;
     int forged_taken_ = 0;
 };
@@ -303,19 +311,15 @@ ssize_t wrapped_write(int fd, const void* buffer, std::size_t size) {
     return real_write(fd, buffer, size);
 }
 
-int wrapped_signal(int fd, eventfd_t value) {
-    const int result = real_signal(fd, value);
-    if (hold_after_signal.exchange(false)) {
-        after_signal.pass();
-    }
-    return result;
+void wrapped_submit(Workers& workers, JobId id, std::string user, Work work) {
+    dispatch.submit(workers, id, std::move(user), std::move(work));
 }
 
-bool wrapped_submit(tcli::Workers& workers, tcli::JobId id, tcli::Work& work) {
-    return dispatch.submit(workers, id, work);
+std::optional<Work> wrapped_cancel(Workers& workers, JobId id) {
+    return dispatch.cancel(workers, id);
 }
 
-std::vector<Completion> wrapped_take(Workers& workers) {
+std::list<Completion> wrapped_take(Workers& workers) {
     return dispatch.take(workers);
 }
 
@@ -408,7 +412,7 @@ public:
 
 private:
     LoopbackOptions prepare(Setup setup) {
-        dispatch.reset(setup.limits.completions);
+        dispatch.reset(setup.limits);
         LoopbackOptions options;
         options.limits = std::move(setup.limits);
         options.hooks = std::move(setup.hooks);
@@ -648,7 +652,7 @@ void a_stalled_receiver_stops_at_two_buffers(std::size_t size) {
     const auto refilled = [&](const ServerStats&) {
         const auto bytes_held = held();
         CHECK(bytes_held <= 2 * buffer);
-        return bytes_held > buffer && dispatch.taken(operation) == dispatch.accepted(operation);
+        return bytes_held > buffer && dispatch.taken(operation) == dispatch.submitted(operation);
     };
     peer.write(frame(Ready{}));
     server.await(refilled);
@@ -732,107 +736,118 @@ void disconnects_never_exceed_the_buffer_limit() {
     other.expect_file("stored", stored);
 }
 
-// 014 and 015
+// 025
 
-// One worker is held, a second job fills the queue and a third transfer is deferred. The
-// only thing that happens afterwards is that the worker takes the second job.
-void a_deferred_transfer_resumes_without_traffic() {
+// The only worker is held while two transfers wait. They finish without another byte.
+void waiting_transfers_resume_without_traffic() {
     auto limits = small_limits();
     limits.workers = 1;
-    limits.queued_jobs = 1;
     Rig rig(Setup{limits});
     auto& server = rig.server;
-    Raw holder(server, "held");
-    Raw second(server, "alice");
+    Raw holder(server, "held"), second(server, "alice");
     const auto& second_traffic = rig.wire.last();
-    Raw third(server, "bob"); // Another user, so that only the full queue can hold it back.
+    Raw third(server, "bob");
     const auto& third_traffic = rig.wire.last();
-    const auto second_bytes = pattern(2'500, 5);
-    const auto third_bytes = pattern(700, 6);
-    const auto second_revision = second.start_upload("second", second_bytes.size());
+    const auto bytes = pattern(900, 5);
+    const auto second_revision = second.start_upload("a", bytes.size());
     const auto second_job = dispatch.latest();
-    const auto third_revision = third.start_upload("third", third_bytes.size());
+    const auto third_revision = third.start_upload("a", bytes.size());
     const auto third_job = dispatch.latest();
-
     test::held_storage.close();
     holder.write(frame(List{}));
     test::held_storage.await_arrivals(1);
-    const auto held_job = dispatch.latest();
-    const std::uint64_t second_before = second_traffic.in;
-    const std::uint64_t third_before = third_traffic.in;
-    second.write(second_bytes + digest_of(second_bytes));
-    dispatch.await_accepted(second_job, 3);
-    third.write(third_bytes + digest_of(third_bytes));
-    dispatch.await_refused(third_job, 1);
-    rig.await_in(second_traffic, second_before + 2'000);
-    rig.await_in(third_traffic, third_before + third_bytes.size() + 32);
+    const auto second_end = second_traffic.in + bytes.size() + 32;
+    const auto third_end = third_traffic.in + bytes.size() + 32;
+    second.write(bytes + digest_of(bytes));
+    third.write(bytes + digest_of(bytes));
+    dispatch.await_submitted(second_job, 3); // The check, the admission and the write.
+    dispatch.await_submitted(third_job, 3);
+    rig.await_in(second_traffic, second_end);
+    rig.await_in(third_traffic, third_end);
+    CHECK(second.silent() && third.silent());
 
-    // The worker publishes the held job and stops before it takes the next one, until the
-    // loop has handled that result and found the queue still full.
-    after_signal.close();
-    hold_after_signal = true;
-    disk_writes.hold(second_bytes.substr(0, 1000));
-    const int refused = dispatch.refused(third_job);
     test::held_storage.open();
-    after_signal.await_arrivals(1);
-    CHECK(std::holds_alternative<ListResult>(holder.expect()));
-    CHECK(dispatch.taken(held_job) == 2);
-    dispatch.await_refused(third_job, refused + 2);
-    CHECK(dispatch.accepted(third_job) == 2);
-    const std::uint64_t traffic = second_traffic.in + third_traffic.in;
-    after_signal.open();
-    disk_writes.await();
-    dispatch.await_accepted(third_job, 3);
-    CHECK(dispatch.taken(second_job) == 2); // Its write is still held.
-    CHECK(second_traffic.in + third_traffic.in == traffic);
-
-    disk_writes.release();
-    CHECK(third.expect() == Message{Success{third_revision}});
     CHECK(second.expect() == Message{Success{second_revision}});
-    second.expect_file("second", second_bytes);
-    third.expect_file("third", third_bytes);
+    CHECK(third.expect() == Message{Success{third_revision}});
+    CHECK(second_traffic.in == second_end && third_traffic.in == third_end);
+    CHECK(std::holds_alternative<ListResult>(holder.expect()));
+    second.expect_file("a", bytes);
+    third.expect_file("a", bytes);
     expect_nothing_left(server);
 }
 
-// 016
-
-// The queue is empty and the other workers are idle, but the only completion slot belongs to a
-// result the loop has not handled. Its client leaving changes nothing.
-void an_unhandled_result_defers_the_next_job(bool disconnect) {
+// One worker for each user. The user's share is free again as soon as a job ends, although the
+// loop has not handled its result. Its client leaving changes nothing.
+void an_unhandled_result_holds_nothing_back(bool disconnect) {
     auto limits = small_limits();
-    limits.completions = 1;
+    limits.workers = 2;
     Rig rig(Setup{limits});
     auto& server = rig.server;
     Raw first(server, "alice"), second(server, "alice");
     const auto bytes = pattern(900, 7);
     const auto first_revision = first.start_upload("first", bytes.size());
     const auto first_job = dispatch.latest();
-    const auto second_revision = second.start_upload("second", bytes.size());
-    const auto second_job = dispatch.latest();
 
     dispatch.withhold(first_job);
     first.write(bytes);
     dispatch.await_withheld();
-    second.write(bytes + digest_of(bytes));
-    dispatch.await_refused(second_job, 1);
     if (disconnect) {
         first.close();
         server.await([](const ServerStats& now) { return now.connections == 1; });
     }
-    // Any event makes the loop try again.
-    const int refused = dispatch.refused(second_job);
-    Raw visitor(server.connect());
-    dispatch.await_refused(second_job, refused + 1);
-    CHECK(dispatch.accepted(second_job) == 2);
-    CHECK(server.server().stats().payload_buffers == 4);
-
+    second.upload("second", bytes);
+    CHECK(server.server().stats().transfers == 1);
     dispatch.deliver();
-    CHECK(second.expect() == Message{Success{second_revision}});
     if (!disconnect) {
         first.write(digest_of(bytes));
         CHECK(first.expect() == Message{Success{first_revision}});
     }
     second.expect_file("second", bytes);
+    expect_nothing_left(server);
+}
+
+// Clients that leave take their waiting jobs with them. Only transfers keep one, for as long as
+// they hold a slot.
+void clients_that_leave_do_not_pile_up_jobs() {
+    auto limits = small_limits();
+    limits.transfers_per_user = 4;
+    Rig rig(Setup{limits});
+    auto& server = rig.server;
+    const auto bytes = pattern(900, 24);
+    std::vector<std::unique_ptr<Raw>> running;
+    for (int i = 0; i < 2; ++i) { // The share of one user.
+        running.push_back(std::make_unique<Raw>(server, "alice"));
+        (void)running.back()->start_upload("a" + std::to_string(i), 5'000);
+    }
+    disk_writes.hold(bytes);
+    for (auto& peer : running) {
+        peer->write(bytes + bytes);
+    }
+    disk_writes.await(2);
+    for (auto& peer : running) {
+        peer->reset();
+    }
+    for (int i = 0; i < 60; ++i) {
+        Raw peer(server, "alice");
+        const Message request = i % 3 == 0   ? Message{List{}}
+                                : i % 3 == 1 ? Message{Upload{"b", 3}}
+                                             : Message{Download{"b"}};
+        const auto before = dispatch.latest();
+        const bool full = server.server().stats().transfers == limits.transfers_per_user;
+        peer.write(frame(request));
+        if (full && i % 3 != 0) {
+            CHECK(peer.expect() == error("SERVER_BUSY"));
+        } else {
+            dispatch.await_storage_job_after(before);
+        }
+        peer.close();
+        server.await([](const ServerStats& now) { return now.connections == 0; });
+        flush_as(server, "bob");
+        // The two that run, and a cleanup for each cancelled transfer.
+        CHECK(dispatch.unfinished() == (i == 0 ? 2u : i == 1 ? 3u : 4u));
+        CHECK(server.server().stats().transfers == dispatch.unfinished());
+    }
+    disk_writes.release();
     expect_nothing_left(server);
 }
 
@@ -918,7 +933,7 @@ void held_back_jobs_keep_their_order() {
     for (std::size_t i = 1; i < 4; ++i) {
         peers[i]->write(i == 2 ? bytes : bytes + digest_of(bytes));
         flush_as(server, "bob"); // The loop has seen it.
-        CHECK(dispatch.accepted(jobs[i]) == 2 && dispatch.refused(jobs[i]) == 0);
+        CHECK(dispatch.submitted(jobs[i]) == 3 && dispatch.taken(jobs[i]) == 2);
     }
     peers[2]->close(); // Its write never runs, only its cleanup.
     flush_as(server, "bob");
@@ -936,8 +951,8 @@ void held_back_jobs_keep_their_order() {
                                     [&](const JobId& id) { return id.operation == operation; });
     });
     const auto op = [&](std::size_t i) { return jobs[i].operation; };
-    // The writes, then the cleanup and what followed each write.
-    CHECK((alice == std::vector{op(1), op(3), op(2), op(0), op(1), op(3)}));
+    // The writes, then the cleanup and the publications.
+    CHECK((alice == std::vector{op(0), op(1), op(3), op(2), op(0), op(1), op(3)}));
 }
 
 // A client that left still occupies its user's share until the disk lets go.
@@ -1462,8 +1477,6 @@ void everything_at_once() {
     limits.buffer_size = 4'096;
     limits.transfers = 8;
     limits.workers = 4;
-    limits.queued_jobs = 2;
-    limits.completions = 5;
     limits.revocation_sweep = 5ms;
     Rig rig(Setup{limits});
     auto& server = rig.server;
@@ -1496,10 +1509,11 @@ int main() {
     }
     disconnects_never_exceed_the_buffer_limit();
 
-    a_deferred_transfer_resumes_without_traffic();
+    waiting_transfers_resume_without_traffic();
     for (const bool disconnect : {false, true}) {
-        an_unhandled_result_defers_the_next_job(disconnect);
+        an_unhandled_result_holds_nothing_back(disconnect);
     }
+    clients_that_leave_do_not_pile_up_jobs();
 
     for (const auto kind : {Late::login, Late::check, Late::list, Late::upload_admission,
                             Late::download_admission, Late::write, Late::publish, Late::read}) {

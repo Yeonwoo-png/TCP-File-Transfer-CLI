@@ -69,9 +69,8 @@ Server::Loop::Buffer::~Buffer() {
 
 // Operations and their jobs.
 
-void Server::Loop::finish_jobs(Pool& pool) {
-    for (auto& completion : pool.workers.take_completions()) {
-        Completion done(std::move(completion)); // Settled at the end of each turn.
+void Server::Loop::finish_jobs(Workers& workers) {
+    for (auto& done : workers.take_completions()) {
         if (done.error) {
             report(log, "run a job", describe(done.error));
         }
@@ -79,49 +78,24 @@ void Server::Loop::finish_jobs(Pool& pool) {
         // Both IDs have to match, although the server never reuses either.
         if (place != operations.end() && place->second->id == done.id) {
             auto& operation = *place->second;
-            operation.job = Operation::Job::none;
-            const auto share = pool.submitted.find(operation.user);
-            if (--share->second == 0) {
-                pool.submitted.erase(share);
-            }
+            operation.has_job = false;
             (this->*operation.handler)(operation, done);
         }
-    }
-    submit_deferred(pool); // Settling frees capacity without a wakeup.
-}
-
-// Oldest first, but a job whose user is at the limit lets others pass.
-void Server::Loop::submit_deferred(Pool& pool) {
-    for (auto place = pool.deferred.begin(); place != pool.deferred.end();) {
-        auto& operation = *operations.at(*place);
-        const auto share = pool.submitted.find(operation.user);
-        if (share != pool.submitted.end() && share->second >= pool.share) {
-            ++place;
-            continue;
-        }
-        if (!pool.workers.try_submit(operation.id, *operation.deferred)) {
-            return;
-        }
-        ++pool.submitted[operation.user];
-        operation.deferred.reset();
-        operation.job = Operation::Job::running;
-        place = pool.deferred.erase(place);
+        done.result = {}; // Frees buffers before the next turn.
     }
 }
 
 void Server::Loop::submit(Operation& operation, Work work, Operation::Handler handler) {
     operation.handler = handler;
-    operation.deferred.emplace(std::move(work));
-    operation.job = Operation::Job::deferred;
-    operation.pool->deferred.push_back(operation.id.operation);
-    submit_deferred(*operation.pool);
+    operation.has_job = true;
+    operation.workers->submit(operation.id, operation.user, std::move(work));
 }
 
 // A call that never returns cannot be stopped, and it still owns what it works on. So this
 // only tells the administrator.
 void Server::Loop::report_slow_jobs() {
-    const auto report_pool = [&](Pool& pool, const char* what) {
-        for (auto count = pool.workers.count_overdue(limits.slow_job); count > 0; --count) {
+    const auto report_pool = [&](Workers& workers, const char* what) {
+        for (auto count = workers.count_overdue(limits.slow_job); count > 0; --count) {
             report(log, what,
                    "still running after " +
                        std::to_string(
@@ -138,7 +112,7 @@ Server::Loop::Operation& Server::Loop::create_operation(std::uint64_t connection
     const JobId id{connection_id, next_id++};
     auto operation = std::make_unique<Operation>();
     operation->id = id;
-    operation->pool = &identity_jobs;
+    operation->workers = &identity_jobs;
     return *operations.emplace(id.operation, std::move(operation)).first->second;
 }
 
@@ -161,18 +135,25 @@ void Server::Loop::end_operation(Operation& operation) {
     }
 }
 
+// The client has gone. What it submitted completely is finished, and so is a job that runs.
 void Server::Loop::abandon_operation(Operation& operation) {
-    if (operation.job == Operation::Job::running) {
-        return; // Its handler finds the connection gone.
-    }
-    if (operation.transfer) {
-        if (!operation.transfer->complete && !operation.transfer->releasing) {
-            release(operation);
-        }
+    auto* const transfer = operation.transfer.get();
+    if (transfer && (transfer->complete || transfer->releasing)) {
         return;
     }
-    std::erase(operation.pool->deferred, operation.id.operation);
-    end_operation(operation);
+    std::optional<Work> cancelled;
+    if (operation.has_job) {
+        cancelled = operation.workers->cancel(operation.id);
+        if (!cancelled) {
+            return; // Its handler finds the connection gone.
+        }
+        operation.has_job = false;
+    }
+    if (transfer) {
+        release(operation, std::move(cancelled));
+    } else {
+        end_operation(operation);
+    }
 }
 
 Server::Loop::Operation* Server::Loop::operation_of(const Connection& connection) const {
@@ -230,7 +211,7 @@ void Server::Loop::on_checked(Operation& operation, Completion& done) {
     auto* const connection = owner_of(operation);
     const auto* const result = done.result.get_if<Checked>();
     if (connection && result && result->access == Access::allowed) {
-        operation.pool = &storage_jobs;
+        operation.workers = &storage_jobs;
         std::visit([&](auto& request) { start(operation, *connection, request); },
                    operation.request);
         return;
@@ -462,7 +443,7 @@ void Server::Loop::offer(Operation& operation, Connection& connection, const Mes
 
 void Server::Loop::store_next(Operation& operation) {
     auto& transfer = *operation.transfer;
-    if (operation.job != Operation::Job::none) {
+    if (operation.has_job) {
         return;
     }
     if (!transfer.full.empty()) {
@@ -525,7 +506,7 @@ void Server::Loop::on_publish_done(Operation& operation, Completion& done) {
 
 void Server::Loop::read_ahead(Operation& operation) {
     auto& transfer = *operation.transfer;
-    if (operation.job != Operation::Job::none || transfer.unread == 0 || transfer.spare.empty()) {
+    if (operation.has_job || transfer.unread == 0 || transfer.spare.empty()) {
         return;
     }
     const auto wanted = std::min<std::uint64_t>(transfer.unread, limits.buffer_size);
@@ -579,9 +560,9 @@ void Server::Loop::fail_transfer(Operation& operation) {
 }
 
 // Give back everything a transfer holds while none of its jobs is running. Destroying a
-// staged upload or a stored object can block, so that is a job too. A deferred job holds
-// some of them. It is destroyed there without having run.
-void Server::Loop::release(Operation& operation) {
+// staged upload or a stored object can block, so that is a job too. A cancelled job holds
+// what it had taken from the transfer. It is destroyed there without having run.
+void Server::Loop::release(Operation& operation, std::optional<Work> cancelled) {
     struct Discard {
         std::optional<StagedUpload> staged;
         std::optional<StoredObject> object;
@@ -593,13 +574,8 @@ void Server::Loop::release(Operation& operation) {
     transfer.active.reset();
     transfer.full.clear();
     transfer.spare.clear();
-    if (operation.job == Operation::Job::deferred) {
-        std::erase(operation.pool->deferred, operation.id.operation);
-        operation.job = Operation::Job::none;
-    }
     Discard discard{std::exchange(transfer.staged, std::nullopt),
-                    std::exchange(transfer.object, std::nullopt),
-                    std::exchange(operation.deferred, std::nullopt)};
+                    std::exchange(transfer.object, std::nullopt), std::move(cancelled)};
     if (discard.staged || discard.object || discard.cancelled) {
         submit(operation, std::move(discard), &Loop::on_release_done);
     } else {

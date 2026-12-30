@@ -2,16 +2,20 @@
 
 #include <tcli/workers.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <exception>
 #include <iostream>
 #include <latch>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -73,8 +77,8 @@ struct Gate {
     }
 };
 
-bool submit(Workers& workers, std::uint64_t operation, Work work) {
-    return workers.try_submit({1, operation}, work);
+void submit(Workers& workers, std::uint64_t operation, Work work, const char* user = "") {
+    workers.submit({1, operation}, user, std::move(work));
 }
 
 std::vector<Completion> take(Workers& workers, Loop& loop, std::size_t count) {
@@ -90,15 +94,14 @@ std::vector<Completion> take(Workers& workers, Loop& loop, std::size_t count) {
 }
 
 void result_returns_with_its_ids() {
-    Workers workers(1, 1, 1);
+    Workers workers(1, 1);
     Loop loop(workers);
     CHECK((::fcntl(workers.event_fd(), F_GETFL) & O_NONBLOCK) != 0);
     CHECK((::fcntl(workers.event_fd(), F_GETFD) & FD_CLOEXEC) != 0);
     CHECK(workers.take_completions().empty());
 
-    Work work = [value = std::make_unique<int>(7)]() mutable { return std::move(value); };
-    CHECK(workers.try_submit({3, 9}, work));
-    CHECK(!work);
+    workers.submit({3, 9}, "",
+                   [value = std::make_unique<int>(7)]() mutable { return std::move(value); });
     auto done = take(workers, loop, 1);
     CHECK((done[0].id == JobId{3, 9}));
     CHECK(!done[0].error);
@@ -106,94 +109,116 @@ void result_returns_with_its_ids() {
     CHECK(**done[0].result.get_if<std::unique_ptr<int>>() == 7);
 }
 
-// Completion capacity is ample and the only job never finishes, so nothing but the queue
-// gaining space can wake the loop.
-void full_queue_wakes_the_loop_while_the_job_runs() {
-    Gate gate;
-    Workers workers(1, 1, 3);
+// Far more jobs than threads. Each runs once, and those of one user start in order.
+void every_job_runs_once_and_in_order() {
+    constexpr std::uint64_t jobs = 3'000;
+    const char* const users[] = {"alice", "bob", "carol"};
+    Workers workers(4, 1);
     Loop loop(workers);
-    CHECK(submit(workers, 1, gate.job()));
+    std::mutex mutex;
+    std::vector<std::uint64_t> started[3];
+    for (std::uint64_t i = 0; i < jobs; ++i) {
+        submit(
+            workers, i,
+            [&, i] {
+                const std::lock_guard lock(mutex);
+                started[i % 3].push_back(i);
+            },
+            users[i % 3]);
+    }
+    std::vector<int> seen(jobs);
+    for (const auto& done : take(workers, loop, jobs)) {
+        ++seen[done.id.operation];
+    }
+    CHECK(seen == std::vector<int>(jobs, 1));
+    for (std::uint64_t user = 0; user < 3; ++user) {
+        CHECK(started[user].size() == jobs / 3 && std::ranges::is_sorted(started[user]));
+    }
+}
+
+// Alice's share is two of four threads. Bob passes her waiting jobs, and the end of one of her
+// running jobs starts her oldest one, although nobody takes the result.
+void a_share_holds_back_only_its_user() {
+    Gate first, second, third, fourth;
+    Workers workers(4, 2);
+    Loop loop(workers);
+    submit(workers, 1, first.job(), "alice");
+    submit(workers, 2, second.job(), "alice");
+    first.started.wait();
+    second.started.wait();
+    submit(workers, 3, third.job(), "alice");
+    submit(workers, 4, fourth.job(), "alice");
+    submit(workers, 5, [] {}, "bob");
+    CHECK(take(workers, loop, 1)[0].id.operation == 5);
+    CHECK(!third.started.try_wait());
+
+    first.release.count_down();
+    third.started.wait();
+    CHECK(!fourth.started.try_wait());
+    second.release.count_down();
+    fourth.started.wait();
+    third.release.count_down();
+    fourth.release.count_down();
+    CHECK(take(workers, loop, 4).size() == 4);
+}
+
+void a_cancelled_job_comes_back() {
+    Gate gate;
+    std::atomic<int> ran = 0;
+    const auto resource = std::make_shared<int>(0);
+    Workers workers(1, 1);
+    Loop loop(workers);
+    submit(workers, 1, gate.job());
     gate.started.wait();
-    loop.sleep();
-    CHECK(workers.take_completions().empty());
-
-    Work second = [] { return 2; };
-    CHECK(workers.try_submit({1, 2}, second));
-    Work deferred = [] { return 3; };
-    CHECK(!workers.try_submit({1, 3}, deferred));
-    CHECK(static_cast<bool>(deferred));
-    CHECK(!loop.awake());
-
+    submit(workers, 2, [&ran, held = resource] { ++ran; });
+    submit(workers, 3, [&ran] { ++ran; });
+    CHECK(!workers.cancel({1, 1})); // Already running,
+    CHECK(!workers.cancel({2, 2})); // and unknown.
+    {
+        const auto work = workers.cancel({1, 2});
+        CHECK(work && resource.use_count() == 2);
+    }
+    CHECK(resource.use_count() == 1);
+    CHECK(!workers.cancel({1, 2}));
     gate.release.count_down();
-    std::vector<Completion> all;
-    while (all.size() < 3) {
+    const auto done = take(workers, loop, 2);
+    CHECK(done[0].id.operation == 1 && done[1].id.operation == 3 && ran == 1);
+    CHECK(!workers.cancel({1, 3})); // Finished.
+}
+
+// The start of a job and its cancellation race. Exactly one of them wins.
+void a_job_is_cancelled_or_runs() {
+    std::atomic<int> ran = 0;
+    int cancelled = 0, completed = 0;
+    Workers workers(2, 2);
+    constexpr int jobs = 20'000;
+    for (int i = 0; i < jobs; ++i) {
+        const auto id = static_cast<std::uint64_t>(i);
+        submit(workers, id, [&ran] { ++ran; });
+        for (int spin = i % 64 * 8; spin > 0; --spin) {
+            static_cast<void>(ran.load());
+        }
+        cancelled += workers.cancel({1, id}) ? 1 : 0;
+        completed += static_cast<int>(workers.take_completions().size());
+    }
+    Loop loop(workers);
+    while (completed < jobs - cancelled) {
         loop.sleep();
-        for (auto& done : workers.take_completions()) {
-            all.push_back(std::move(done));
-        }
-        if (deferred) {
-            static_cast<void>(workers.try_submit({1, 3}, deferred));
-        }
+        completed += static_cast<int>(workers.take_completions().size());
     }
-    for (std::uint64_t i = 0; i < 3; ++i) {
-        CHECK((all[i].id == JobId{1, i + 1}));
-    }
-    CHECK(*all[2].result.get_if<int>() == 3);
-}
-
-void refused_enqueue_returns_its_reservation() {
-    Gate gate;
-    Workers workers(1, 1, 3);
-    Loop loop(workers);
-    CHECK(submit(workers, 1, gate.job()));
-    gate.started.wait();
-    CHECK(submit(workers, 2, [] {}));
-    for (int i = 0; i < 10; ++i) {
-        CHECK(!submit(workers, 3, [] {}));
-    }
-    gate.release.count_down();
-    const auto unsettled = take(workers, loop, 2);
-
-    // One of the three slots must still be free, and only one.
-    CHECK(submit(workers, 3, [] {}));
-    const auto last = take(workers, loop, 1);
-    CHECK(!submit(workers, 4, [] {}));
-}
-
-void unsettled_result_defers_the_next_job() {
-    Workers workers(1, 4, 1);
-    Loop loop(workers);
-    CHECK(submit(workers, 1, [] {}));
-    Work deferred = [] {};
-    CHECK(!workers.try_submit({1, 2}, deferred));
-    auto done = take(workers, loop, 1);
-    CHECK(!workers.try_submit({1, 2}, deferred));
-    CHECK(static_cast<bool>(deferred));
-
-    // Moving a completion around settles nothing. Its last owner does, once.
-    Completion moved = std::move(done[0]);
-    done.clear();
-    CHECK(!workers.try_submit({1, 2}, deferred));
-    Workers::settle(std::move(moved));
-    CHECK(workers.try_submit({1, 2}, deferred));
-    CHECK(!submit(workers, 3, [] {}));
-
-    // Dropping a stale result unread is enough.
-    done = take(workers, loop, 1);
-    done.clear();
-    CHECK(submit(workers, 3, [] {}));
-    CHECK(!submit(workers, 4, [] {}));
+    CHECK(completed == jobs - cancelled && ran == completed);
+    CHECK(cancelled > 0 && completed > 0); // Otherwise nothing raced.
 }
 
 void one_wakeup_can_carry_everything() {
     Gate first;
     Gate last;
-    Workers workers(1, 2, 8);
+    Workers workers(1, 1);
     Loop loop(workers);
-    CHECK(submit(workers, 1, first.job()));
+    submit(workers, 1, first.job());
     first.started.wait();
-    CHECK(submit(workers, 2, [] {}));
-    CHECK(submit(workers, 3, last.job()));
+    submit(workers, 2, [] {});
+    submit(workers, 3, last.job());
     first.release.count_down();
     // The single worker publishes and signals a job before starting the next.
     last.started.wait();
@@ -201,9 +226,9 @@ void one_wakeup_can_carry_everything() {
     loop.sleep();
     const auto done = workers.take_completions();
     CHECK(done.size() == 2);
-    CHECK(done[0].id.operation == 1 && done[1].id.operation == 2);
+    CHECK(done.front().id.operation == 1 && done.back().id.operation == 2);
     CHECK(!loop.awake());
-    CHECK(submit(workers, 4, [] {}));
+    submit(workers, 4, [] {});
 
     // Published while the previous batch is still held.
     last.release.count_down();
@@ -213,20 +238,20 @@ void one_wakeup_can_carry_everything() {
 
 void jobs_finish_out_of_order() {
     Gate gate;
-    Workers workers(2, 2, 2);
+    Workers workers(2, 2);
     Loop loop(workers);
-    CHECK(submit(workers, 1, gate.job()));
+    submit(workers, 1, gate.job());
     gate.started.wait();
-    CHECK(submit(workers, 2, [] {}));
+    submit(workers, 2, [] {});
     CHECK(take(workers, loop, 1)[0].id.operation == 2);
     gate.release.count_down();
     CHECK(take(workers, loop, 1)[0].id.operation == 1);
 }
 
 void throwing_job_still_completes() {
-    Workers workers(1, 2, 2);
+    Workers workers(1, 1);
     Loop loop(workers);
-    CHECK(submit(workers, 1, []() -> int { throw std::runtime_error("synthetic failure"); }));
+    submit(workers, 1, []() -> int { throw std::runtime_error("synthetic failure"); });
     {
         auto done = take(workers, loop, 1);
         CHECK(done[0].id.operation == 1);
@@ -240,9 +265,9 @@ void throwing_job_still_completes() {
         }
         CHECK(rethrown);
     }
-    // The worker survives and the slot came back.
-    CHECK(submit(workers, 2, [] {}));
-    CHECK(submit(workers, 3, [] {}));
+    // The worker survives.
+    submit(workers, 2, [] {});
+    submit(workers, 3, [] {});
     CHECK(!take(workers, loop, 2)[1].error);
 }
 
@@ -258,10 +283,10 @@ void job_resources_are_freed_before_the_result_shows() {
         }
     };
     Gate gate;
-    Workers workers(1, 2, 1);
+    Workers workers(1, 1);
     Loop loop(workers);
     std::unique_ptr<int, SlowRelease> resource(new int(0), SlowRelease{&gate});
-    CHECK(submit(workers, 1, [held = std::move(resource)] {}));
+    submit(workers, 1, [held = std::move(resource)] {});
     gate.started.wait();
     CHECK(!loop.awake());
     CHECK(workers.take_completions().empty());
@@ -269,42 +294,30 @@ void job_resources_are_freed_before_the_result_shows() {
     CHECK(take(workers, loop, 1).size() == 1);
 }
 
-// Every dequeue also signals here, so results keep arriving while the loop is handling an
-// empty wakeup. A result missed at that moment has no later event to rescue it.
+// A result missed while the loop clears a wakeup has no later event to rescue it. The second
+// job of each round is published at about that moment.
 void result_during_a_wakeup_is_not_lost() {
-    Workers workers(1, 1, 1);
+    Workers workers(1, 1);
     Loop loop(workers);
     for (std::uint64_t i = 0; i < 20'000; ++i) {
-        CHECK(submit(workers, i, [] {}));
-        CHECK(take(workers, loop, 1)[0].id.operation == i);
+        submit(workers, 2 * i, [] {});
+        submit(workers, 2 * i + 1, [] {});
+        const auto done = take(workers, loop, 2);
+        CHECK(done[0].id.operation == 2 * i && done[1].id.operation == 2 * i + 1);
     }
 }
 
 void misuse_is_refused() {
-    const std::size_t counts[][3] = {{0, 1, 1}, {1, 0, 1}, {1, 1, 0}};
-    for (const auto& [threads, queue, completions] : counts) {
+    const std::size_t counts[][2] = {{0, 1}, {1, 0}};
+    for (const auto& [threads, share] : counts) {
         bool refused = false;
         try {
-            const Workers workers(threads, queue, completions);
+            const Workers workers(threads, share);
         } catch (const std::invalid_argument&) {
             refused = true;
         }
         CHECK(refused);
     }
-
-    Workers workers(1, 1, 1);
-    Loop loop(workers);
-    Work work = [] {};
-    CHECK(workers.try_submit({1, 1}, work));
-    CHECK(take(workers, loop, 1).size() == 1);
-    bool refused = false;
-    try {
-        static_cast<void>(workers.try_submit({1, 1}, work));
-    } catch (const std::invalid_argument&) {
-        refused = true;
-    }
-    CHECK(refused);
-    CHECK(submit(workers, 2, [] {}));
 }
 
 // One worker and a long queue, so destruction starts while most jobs still wait.
@@ -315,14 +328,14 @@ void shutdown_finishes_queued_work() {
     auto resource = std::make_shared<int>(0);
     const std::weak_ptr<int> watch = resource;
     {
-        Workers workers(1, queued, queued + 1);
-        CHECK(submit(workers, 0, gate.job()));
+        Workers workers(1, 1);
+        submit(workers, 0, gate.job());
         gate.started.wait();
         for (std::uint64_t i = 1; i <= queued; ++i) {
-            CHECK(submit(workers, i, [&ran, held = resource] {
+            submit(workers, i, [&ran, held = resource] {
                 ++ran;
                 return held;
-            }));
+            });
         }
         resource.reset();
         gate.release.count_down();
@@ -331,39 +344,46 @@ void shutdown_finishes_queued_work() {
     CHECK(watch.expired()); // Results nobody took were destroyed too.
 }
 
-// Many operations share little capacity. Each has one job outstanding and retries only on
-// a wakeup, so a lost signal stalls the loop and a duplicate or lost job breaks its count.
-void deferred_operations_all_progress() {
+// The same with jobs that the share holds back while the threads are told to stop.
+void shutdown_finishes_held_back_work() {
+    Gate gate;
+    std::atomic<int> ran = 0;
+    {
+        Workers workers(4, 1);
+        submit(workers, 0, gate.job(), "alice");
+        gate.started.wait();
+        for (std::uint64_t i = 1; i <= 100; ++i) {
+            submit(workers, i, [&ran] { ++ran; }, "alice");
+        }
+        std::jthread release([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            gate.release.count_down();
+        });
+    }
+    CHECK(ran == 100);
+}
+
+// Every operation hands one value to its job and gets it back, over and over.
+void many_operations_all_progress() {
     constexpr std::size_t operations = 24;
     constexpr int jobs_each = 200;
     struct Operation {
         std::unique_ptr<int> value = std::make_unique<int>(0);
-        Work work = [] {};
         int finished = 0;
     };
-
-    Workers workers(4, 2, 5);
+    Workers workers(4, 2);
     Loop loop(workers);
     std::vector<Operation> all(operations);
-    std::deque<std::size_t> deferred;
-    const auto prepare = [&](std::size_t index) {
-        all[index].work = [value = std::move(all[index].value)]() mutable {
-            ++*value;
-            return std::move(value);
-        };
-        deferred.push_back(index);
+    const auto start = [&](std::size_t index) {
+        workers.submit({index, 1}, std::to_string(index % 3),
+                       [value = std::move(all[index].value)]() mutable {
+                           ++*value;
+                           return std::move(value);
+                       });
     };
-    const auto submit_deferred = [&] {
-        while (!deferred.empty() &&
-               workers.try_submit({deferred.front(), 1}, all[deferred.front()].work)) {
-            deferred.pop_front();
-        }
-    };
-
     for (std::size_t i = 0; i < operations; ++i) {
-        prepare(i);
+        start(i);
     }
-    submit_deferred();
     for (std::size_t done = 0; done < operations * jobs_each;) {
         loop.sleep();
         for (auto& completion : workers.take_completions()) {
@@ -373,15 +393,9 @@ void deferred_operations_all_progress() {
             CHECK(*operation.value == ++operation.finished);
             ++done;
             if (operation.finished < jobs_each) {
-                prepare(index);
+                start(index);
             }
         }
-        // The batch is settled by now, so its slots are free again.
-        submit_deferred();
-    }
-    CHECK(deferred.empty());
-    for (const auto& operation : all) {
-        CHECK(operation.finished == jobs_each);
     }
 }
 
@@ -389,9 +403,10 @@ void deferred_operations_all_progress() {
 
 int main() {
     result_returns_with_its_ids();
-    full_queue_wakes_the_loop_while_the_job_runs();
-    refused_enqueue_returns_its_reservation();
-    unsettled_result_defers_the_next_job();
+    every_job_runs_once_and_in_order();
+    a_share_holds_back_only_its_user();
+    a_cancelled_job_comes_back();
+    a_job_is_cancelled_or_runs();
     one_wakeup_can_carry_everything();
     jobs_finish_out_of_order();
     throwing_job_still_completes();
@@ -399,6 +414,7 @@ int main() {
     result_during_a_wakeup_is_not_lost();
     misuse_is_refused();
     shutdown_finishes_queued_work();
-    deferred_operations_all_progress();
+    shutdown_finishes_held_back_work();
+    many_operations_all_progress();
     std::cout << "Workers passed\n";
 }

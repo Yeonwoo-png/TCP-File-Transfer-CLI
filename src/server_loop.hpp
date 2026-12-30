@@ -102,34 +102,21 @@ struct Server::Loop {
         bool ok;
     };
 
-    // Workers, and the jobs that wait for them. One user has at most a share of the workers,
-    // so that slow work for one leaves the rest to the others.
-    struct Pool {
-        Pool(std::size_t threads, std::size_t user_share, const Limits& limits)
-            : workers(threads, limits.queued_jobs, limits.completions), share(user_share) {}
-
-        Workers workers;
-        const std::size_t share;
-        std::unordered_map<std::string, std::size_t> submitted; // By user, never zero.
-        std::deque<std::uint64_t> deferred;                     // Operations, oldest first.
-    };
-
     // What a client asked for, or the ERROR for a request that was malformed.
     struct Refusal {
         std::string code;
     };
     using Request = std::variant<Refusal, List, Upload, Download>;
 
-    // Everything behind one request. At most one job at a time, deferred or running.
+    // Everything behind one request. It has at most one job at a time, which is what bounds the
+    // jobs that wait in Workers.
     struct Operation {
         using Handler = void (Loop::*)(Operation&, Completion&);
-        enum class Job { none, deferred, running };
 
         JobId id;
-        Pool* pool = nullptr; // For its next job. Identity jobs come first.
-        std::string user;     // Whose share its jobs and its slot count against.
-        Job job = Job::none;
-        std::optional<Work> deferred;
+        Workers* workers = nullptr; // For its next job. Identity jobs come first.
+        std::string user;           // Whose share its jobs and its slot count against.
+        bool has_job = false;       // Submitted, and its result not handled yet.
         Handler handler = nullptr;
         Request request;                    // Until its user was checked.
         std::unique_ptr<Transfer> transfer; // Only for a transfer that got a slot.
@@ -203,9 +190,8 @@ struct Server::Loop {
     static void count_payload(Connection& connection, std::size_t bytes);
 
     // server_transfer.cpp. A handler may close the connection and erase the operation.
-    void finish_jobs(Pool& pool);
+    void finish_jobs(Workers& workers);
     [[nodiscard]] std::size_t transfers_of(const std::string& user) const;
-    void submit_deferred(Pool& pool);
     void report_slow_jobs();
     void submit(Operation& operation, Work work, Operation::Handler handler);
     Operation& create_operation(std::uint64_t connection_id);
@@ -248,7 +234,7 @@ struct Server::Loop {
     void offer(Operation& operation, Connection& connection, const Message& message);
     void store_next(Operation& operation);
     void read_ahead(Operation& operation);
-    void release(Operation& operation);
+    void release(Operation& operation, std::optional<Work> cancelled = std::nullopt);
     void finish_release(Operation& operation);
     void fail_transfer(Operation& operation);
 
@@ -264,8 +250,8 @@ struct Server::Loop {
     const std::uint64_t min_progress; // File data that earns the next window.
     // The only one that asks who a user is, so that neither slow storage nor a slow user
     // database holds up the other.
-    Pool identity_jobs;
-    Pool storage_jobs;
+    Workers identity_jobs;
+    Workers storage_jobs;
 
     std::uint64_t next_id; // Shared by connections and operations, and never reused.
     std::unordered_map<std::uint64_t, std::unique_ptr<Connection>> connections;
