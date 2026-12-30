@@ -439,7 +439,13 @@ void install_signal_handlers() {
     struct sigaction action{};
     action.sa_handler = on_signal;
     for (const int number : {SIGINT, SIGTERM, SIGHUP, SIGQUIT}) {
-        sigaction(number, &action, nullptr);
+        // nohup ignores a hangup, which has to stay ignored. Shells ignore SIGINT in every
+        // background job of a script, so that says nothing.
+        struct sigaction inherited{};
+        sigaction(number, nullptr, &inherited);
+        if (number != SIGHUP || inherited.sa_handler != SIG_IGN) {
+            sigaction(number, &action, nullptr);
+        }
     }
     signal(SIGPIPE, SIG_IGN); // Report a closed output like any other failed one.
 }

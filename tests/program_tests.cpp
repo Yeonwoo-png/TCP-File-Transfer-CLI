@@ -205,6 +205,7 @@ public:
 
     // How it ended, after finish.
     [[nodiscard]] int exit_status() const { return exit_status_; }
+    void send(int signal) const { CHECK(kill(id_, signal) == 0); }
 
 private:
     fs::path output_;
@@ -356,6 +357,32 @@ void unreadable_input_is_a_failure() {
     CHECK(status_with({}) == 0);
 }
 
+// nohup ignores SIGHUP before it starts a program.
+void an_ignored_hangup_stays_ignored() {
+    const ScriptedServer server;
+    const auto status_after = [&](int signal, bool goes_on) {
+        Program client(server, "list\nlist\n");
+        auto peer = server.accept();
+        peer.log_in();
+        CHECK(std::holds_alternative<List>(peer.expect()));
+        client.send(signal);
+        if (goes_on) {
+            std::this_thread::sleep_for(100ms); // Time for a wrong reaction.
+            peer.reply(ListResult{});
+            CHECK(std::holds_alternative<List>(peer.expect()));
+            peer.reply(ListResult{});
+        }
+        (void)client.finish();
+        return client.exit_status();
+    };
+    CHECK(std::signal(SIGHUP, SIG_DFL) != SIG_ERR); // The tests may run under nohup themselves.
+    CHECK(status_after(SIGHUP, false) == 128 + SIGHUP);
+    CHECK(std::signal(SIGHUP, SIG_IGN) != SIG_ERR);
+    CHECK(status_after(SIGHUP, true) == 0);
+    CHECK(status_after(SIGTERM, false) == 128 + SIGTERM);
+    CHECK(std::signal(SIGHUP, SIG_DFL) != SIG_ERR);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -367,4 +394,5 @@ int main(int argc, char** argv) {
     only_its_revision_confirms_an_unknown_upload();
     missing_standard_descriptors_are_harmless();
     unreadable_input_is_a_failure();
+    an_ignored_hangup_stays_ignored();
 }

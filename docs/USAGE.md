@@ -81,6 +81,7 @@ tcli> quit
 - Ctrl-C cancels the running command and closes the connection. The next command opens a new one.
 - **Unknown outcome.** If the connection fails after a whole upload was sent, the server may or may not have published it. The client says so, shows the revision ID and never retries by itself. Run `list`: the same revision ID confirms the upload. If it is missing, the server may still be finishing.
 - Killing the client with SIGKILL can leave a `.tcli-*.part` file, which is safe to delete. If the client cannot remove such a file after it put a download in place, it says so. This alone does not make the download fail.
+- Under `nohup`, with commands from a pipe or file, the client goes on after its terminal closes.
 
 ## Not included
 
