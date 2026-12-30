@@ -190,7 +190,8 @@ struct Server::Loop {
     [[nodiscard]] static Stage stage_of(const Connection& connection);
     static void count_payload(Connection& connection, std::size_t bytes);
 
-    // server_transfer.cpp. A handler may close the connection and erase the operation.
+    // server_transfer.cpp. A handler may erase its operation, but never closes the connection that
+    // the operation belongs to: finish_jobs drives that one afterwards.
     void finish_jobs(Workers& workers);
     [[nodiscard]] std::size_t transfers_of(const std::string& user) const;
     void report_slow_jobs();

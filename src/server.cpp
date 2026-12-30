@@ -240,7 +240,9 @@ void Server::Loop::expire(Clock::time_point now) {
     }
     for (const auto id : due) {
         // The loop may have been too busy to notice bytes that arrived in time.
-        drive(*find_connection(id));
+        if (auto* connection = find_connection(id)) {
+            drive(*connection);
+        }
         if (auto* connection = find_connection(id); connection && connection->deadline <= now) {
             report_timeout(*connection);
             close(*connection);

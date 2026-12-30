@@ -78,6 +78,9 @@ void Server::Loop::finish_jobs(Workers& workers) {
             auto& operation = *place->second;
             operation.has_job = false;
             (this->*operation.handler)(operation, done);
+            if (auto* const connection = find_connection(done.id.connection)) {
+                drive(*connection);
+            }
         }
         done.result = {}; // Frees buffers before the next turn.
     }
@@ -193,7 +196,6 @@ void Server::Loop::on_login_done(Operation& operation, Completion& done) {
         connection->logged_in = true;
         reply(*connection, Success{});
     }
-    drive(*connection);
 }
 
 void Server::Loop::check(Connection& connection, Request request) {
@@ -223,14 +225,12 @@ void Server::Loop::on_checked(Operation& operation, Completion& done) {
     } else {
         connection->broken = true;
     }
-    drive(*connection);
 }
 
 void Server::Loop::start(Operation& operation, Connection& connection, Refusal& refusal) {
     const ErrorReply error{std::move(refusal.code)};
     end_operation(operation);
     reply(connection, error);
-    drive(connection);
 }
 
 void Server::Loop::start(Operation& operation, Connection&, List& request) {
@@ -256,7 +256,6 @@ void Server::Loop::on_list_done(Operation& operation, Completion& done) {
     } else {
         connection->broken = true; // V1 has no code for a store that cannot be read.
     }
-    drive(*connection);
 }
 
 // Look for sessions and transfers of revoked users and replaced tokens.
@@ -320,7 +319,11 @@ Server::Loop::Ended Server::Loop::end_sessions(const std::vector<Identity>* revo
     Ended ended;
     const auto cut_before = cut_transfers;
     for (const auto id : ids) {
-        retire(*find_connection(id)); // Can still complete a transfer.
+        auto* const connection = find_connection(id);
+        if (!connection) {
+            continue;
+        }
+        retire(*connection); // Can still complete a transfer.
         ended.sessions += find_connection(id) ? 0u : 1u;
     }
     ended.transfers = cut_transfers - cut_before;
@@ -397,7 +400,6 @@ Server::Loop::Connection* Server::Loop::settle_admission(Operation& operation, C
     } else {
         connection->broken = true;
     }
-    drive(*connection);
     return nullptr;
 }
 
@@ -431,7 +433,6 @@ void Server::Loop::offer(Operation& operation, Connection& connection, const Mes
         transfer.farewell = ErrorReply{"SERVER_BUSY"};
         release(operation);
     }
-    drive(connection);
 }
 
 // The socket side calls store_next and read_ahead as it fills and drains buffers, and so does
@@ -476,9 +477,6 @@ void Server::Loop::on_write_done(Operation& operation, Completion& done) {
         return;
     }
     store_next(operation);
-    if (connection) {
-        drive(*connection);
-    }
 }
 
 void Server::Loop::on_publish_done(Operation& operation, Completion& done) {
@@ -497,7 +495,6 @@ void Server::Loop::on_publish_done(Operation& operation, Completion& done) {
     } else {
         reply(*connection, Success{revision_id});
     }
-    drive(*connection);
 }
 
 void Server::Loop::read_ahead(Operation& operation) {
@@ -542,13 +539,12 @@ void Server::Loop::on_read_done(Operation& operation, Completion& done) {
     }
     transfer.full.push_back(std::move(result->buffer));
     read_ahead(operation);
-    drive(*connection);
 }
 
 void Server::Loop::fail_transfer(Operation& operation) {
     operation.transfer->complete = false;
     if (auto* connection = owner_of(operation)) {
-        close(*connection); // Releases the operation.
+        connection->broken = true; // Closing it releases the operation.
     } else {
         release(operation);
     }
@@ -579,11 +575,7 @@ void Server::Loop::release(Operation& operation, std::optional<Work> cancelled) 
 }
 
 void Server::Loop::on_release_done(Operation& operation, Completion&) {
-    auto* const connection = owner_of(operation);
     finish_release(operation);
-    if (connection) {
-        drive(*connection);
-    }
 }
 
 // Return the slot, then queue whatever the client was promised after it.
