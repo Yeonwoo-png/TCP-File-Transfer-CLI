@@ -467,6 +467,8 @@ Decision 014 limited the queue to 64 jobs and decision 016 limited unfinished re
 
 **Tradeoff.** The bound now depends on the event loop keeping its rule, so a test has to watch it. Choosing a job can mean passing over every waiting job of users at their limit, at most a few hundred with the default limits.
 
+Workers also no longer wait for the event loop, so under load each of its turns has more finished jobs to handle, and small requests wait longer. With 16 transfers of 64 MiB, the median LIST of another user rose from 0.28 to 1.79 ms. Counting unhandled results toward the share brought it to 0.6 ms in a trial, but downloads became about 12 percent slower. The owner accepted the longer LIST. [MEASUREMENTS.md](MEASUREMENTS.md) has the numbers.
+
 **Acceptance criteria**
 
 - Submit far more jobs than there are workers. Each runs exactly once, and each user's jobs start in order.

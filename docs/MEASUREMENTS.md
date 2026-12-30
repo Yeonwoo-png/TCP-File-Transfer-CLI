@@ -20,7 +20,7 @@ Every client uploads one file at the same moment, then every client downloads it
 
 ## Minimum transfer rate
 
-**29 December 2026**, same machine, the build with decision 021 alone. Default rate of 64 KiB/s and window of 60 seconds. For 300 seconds, clients wrote or read at a fixed rate over loopback TLS.
+**29 December 2026**, same machine, the build with decision 021 alone. Repeated on commit 3a68b85, after decision 025 and the move of the window into its own module, with the same result in every cell. Default rate of 64 KiB/s and window of 60 seconds. For 300 seconds, clients wrote or read at a fixed rate over loopback TLS.
 
 | Rate KiB/s | Upload | Download |
 | --- | --- | --- |
