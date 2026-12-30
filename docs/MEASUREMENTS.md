@@ -1,21 +1,33 @@
 # TCP Transfer CLI · Measurements
 
-**Loopback · 28 December 2026.** The build after the code review, release build, GCC 16.2.1, OpenSSL 4.1.1, SQLite 3.55.0, Linux 7.3.11. Intel Core Ultra 7 155H laptop with 22 logical CPUs, 30 GiB memory, Samsung MZAL81T0HDLB NVMe drive, ext4.
+**Loopback · 29 December 2026.** The build with decisions 021–024, release build, GCC 16.2.1, OpenSSL 4.1.1, SQLite 3.55.0, Linux 7.3.11. Intel Core Ultra 7 155H laptop with 22 logical CPUs, 30 GiB memory, Samsung MZAL81T0HDLB NVMe drive, ext4.
 
-Server and clients share the machine, so they compete for the same CPUs. Protocol V1 over TLS 1.3, default limits: 4 workers, 16 transfers, 64 KiB buffers. The store is on the NVMe drive. Client files are in memory, so client disk speed plays no part. Downloads probably come from the page cache.
+Server and clients share the machine, so they compete for the same CPUs. Protocol V1 over TLS 1.3, default limits except that one user may have all 16 transfers: 8 workers, of which that user can occupy 4, and 64 KiB buffers. The store is on the NVMe drive. Client files are in memory, so client disk speed plays no part. Downloads probably come from the page cache.
 
-Every client uploads one file at the same moment, then every client downloads it. Upload time includes the server's synchronization to disk. Meanwhile one more session requests the first LIST page over and over. The listing holds at most 37 files, so these times say nothing about large listings. Median of three runs, each with a new server. The LIST maximum is the worst of the three.
+Every client uploads one file at the same moment, then every client downloads it. All of them are one user. Upload time includes the server's synchronization to disk. Meanwhile a session of another user requests the first LIST page over and over. That user has no files, so these times say nothing about large listings. Median of three runs, each with a new server. The LIST maximum is the worst of the three.
 
 | Clients | MiB each | Upload MiB/s | Download MiB/s | LIST p50 ms | LIST p99 ms | LIST max ms | Server peak MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | 1024 | 803 | 961 | 0.11 | 0.56 | 0.83 | 14.5 |
-| 4 | 256 | 1511 | 2019 | 0.37 | 0.82 | 255.22 | 14.6 |
-| 16 | 64 | 1236 | 2016 | 1.28 | 3.03 | 302.11 | 16.9 |
-| 16 | 1 | 111 | 1334 | 1.16 | 35.65 | 70.01 | 16.8 |
+| 1 | 1024 | 783 | 998 | 0.10 | 0.56 | 1.79 | 14.7 |
+| 4 | 256 | 1483 | 2109 | 0.28 | 0.58 | 1.46 | 15.3 |
+| 16 | 64 | 1201 | 2008 | 0.30 | 0.70 | 2.45 | 16.8 |
+| 16 | 1 | 102 | 1294 | 0.11 | 0.78 | 2.33 | 16.4 |
 
-- **Memory.** The idle server uses about 13.3 MiB. Peak memory rises by at most 4 MiB at the full transfer limit and does not depend on file size.
+- **Memory.** The idle server uses about 13.4 MiB. Peak memory rises by at most 4 MiB at the full transfer limit and does not depend on file size.
 - **Small uploads** are limited by synchronizing each file and its record, not by bandwidth.
-- **LIST under load** is normally fast but sometimes waits up to 0.3 seconds. LIST shares the workers with uploads, and all of them can be synchronizing large files at once. With `--workers 8` the wait disappears for 4 clients (at most 2 ms in two runs) but not for 16.
+- **Before and after decision 024.** Three runs of the earlier build, with 4 workers in one queue, alternated with these. Median throughput now differs by -6.2 to +2.3 percent, with uploads 2.2 to 6.2 percent slower. The longest LIST wait of the other user fell from 253 ms to 2.5 ms.
+
+## Minimum transfer rate
+
+**29 December 2026**, same machine, the build with decision 021 alone. Default rate of 64 KiB/s and window of 60 seconds. For 300 seconds, clients wrote or read at a fixed rate over loopback TLS.
+
+| Rate KiB/s | Upload | Download |
+| --- | --- | --- |
+| 32, 48, 56, 60 | ended | ended |
+| 64 | ended | kept |
+| 68, 72, 80, 96 | kept | kept |
+
+At 32 KiB/s the server ended both after about one window. The client of the download noticed only after 189 seconds, because it first read the 6 MB that the kernel already held. The slot was free long before. A slow network and larger kernel buffers were not measured.
 
 **Two machines.** Not measured. No second machine was available.
 
@@ -27,4 +39,6 @@ cmake --build build --target tcli-server tcli-bench
 tools/measure_loopback.sh build ./bench-data    # creates and removes ./bench-data
 ```
 
-For two machines, start `tcli-server` on one and run `TCLI_TOKEN=... build/tcli-bench CA_FILE HOST PORT CLIENTS MIB WORK_DIR` on the other. It prints the same columns without memory and leaves its uploads on the server.
+`tools/measure_minimum_rate.py build/tcli-server ./rate-data` repeats the second table in five minutes.
+
+For two machines, start `tcli-server` on one and run `TCLI_TOKEN=... TCLI_LIST_TOKEN=... build/tcli-bench CA_FILE HOST PORT CLIENTS MIB WORK_DIR` on the other. It prints the same columns without memory and leaves its uploads on the server.

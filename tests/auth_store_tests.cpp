@@ -74,15 +74,22 @@ std::string add(AuthStore& store, std::string_view name) {
     return std::get<std::string>(added);
 }
 
+using Login = std::variant<Identity, LoginError>;
+
 std::string user_of(AuthStore& store, std::string_view token) {
-    const auto identity = store.authenticate(token);
+    const auto login = store.authenticate(token);
+    const auto* const identity = std::get_if<Identity>(&login);
     return identity ? identity->user : "";
 }
 
 Identity log_in(AuthStore& store, std::string_view token) {
-    const auto identity = store.authenticate(token);
-    CHECK(identity.has_value());
-    return *identity;
+    const auto login = store.authenticate(token);
+    CHECK(std::holds_alternative<Identity>(login));
+    return std::get<Identity>(login);
+}
+
+bool refused(AuthStore& store, std::string_view token) {
+    return store.authenticate(token) == Login(LoginError::refused);
 }
 
 template <class T>
@@ -149,7 +156,7 @@ void a_token_identifies_its_user() {
         CHECK(alice.size() == 64 && bob.size() == 64 && alice != bob);
         CHECK(alice.find_first_not_of("0123456789abcdef") == std::string::npos);
         CHECK(user_of(store, alice) == "alice");
-        CHECK(store.allowed(log_in(store, alice)));
+        CHECK(store.access(log_in(store, alice)) == Access::allowed);
     }
     AuthStore reopened(directory.file());
     CHECK(user_of(reopened, alice) == "alice");
@@ -160,20 +167,20 @@ void a_token_identifies_its_user() {
 void anything_else_is_denied() {
     const Directory directory;
     AuthStore store(directory.file());
-    CHECK(!store.authenticate(""));
+    CHECK(refused(store, ""));
     const auto token = add(store, "alice");
-    CHECK(!store.authenticate(""));
-    CHECK(!store.authenticate("alice"));
-    CHECK(!store.authenticate(token.substr(1)));
-    CHECK(!store.authenticate(token + "0"));
-    CHECK(!store.authenticate(token + "\0"s));
-    CHECK(!store.authenticate(std::string(64, '0')));
+    CHECK(refused(store, ""));
+    CHECK(refused(store, "alice"));
+    CHECK(refused(store, token.substr(1)));
+    CHECK(refused(store, token + "0"));
+    CHECK(refused(store, token + "\0"s));
+    CHECK(refused(store, std::string(64, '0')));
     const auto alice = log_in(store, token);
     for (const auto& name : {"bob"s, "Alice"s, "alice\0"s, ""s, "alice' OR '1'='1"s}) {
-        CHECK(!store.allowed({name, alice.credential}));
+        CHECK(store.access({name, alice.credential}) == Access::revoked);
     }
-    CHECK(!store.allowed({"alice", ""}));
-    CHECK(!store.allowed({"alice", token}));
+    CHECK(store.access({"alice", ""}) == Access::revoked);
+    CHECK(store.access({"alice", token}) == Access::revoked);
     CHECK(alice.credential.find(token) == std::string::npos);
 }
 
@@ -201,11 +208,11 @@ void a_name_is_used_once() {
     const auto alice = log_in(store, token);
     CHECK(store.revoke_user("bob") == AuthError::not_found);
     CHECK(!store.revoke_user("alice"));
-    CHECK(!store.authenticate(token));
-    CHECK(!store.allowed(alice));
+    CHECK(refused(store, token));
+    CHECK(store.access(alice) == Access::revoked);
     CHECK(!store.revoke_user("alice"));
     CHECK(fails(store.add_user("alice"), AuthError::revoked));
-    CHECK(!store.allowed(alice));
+    CHECK(store.access(alice) == Access::revoked);
     CHECK((users(store) == std::vector<User>{{"alice", true}}));
 }
 
@@ -220,16 +227,16 @@ void a_replaced_token_ends_its_sessions() {
     CHECK(std::holds_alternative<std::string>(replaced));
     const auto& token = std::get<std::string>(replaced);
     CHECK(token.size() == 64 && token != old_token);
-    CHECK(!store.authenticate(old_token));
-    CHECK(!store.allowed(old_session));
+    CHECK(refused(store, old_token));
+    CHECK(store.access(old_session) == Access::revoked);
     const auto session = log_in(store, token);
-    CHECK(session.user == "alice" && store.allowed(session));
-    CHECK(store.allowed(bob));
+    CHECK(session.user == "alice" && store.access(session) == Access::allowed);
+    CHECK(store.access(bob) == Access::allowed);
 
     CHECK(fails(store.replace_token("carol"), AuthError::not_found));
     CHECK(!store.revoke_user("alice"));
     CHECK(fails(store.replace_token("alice"), AuthError::revoked));
-    CHECK(!store.authenticate(token) && !store.allowed(session));
+    CHECK(refused(store, token) && store.access(session) == Access::revoked);
     CHECK((users(store) == std::vector<User>{{"alice", true}, {"bob", false}}));
 }
 
@@ -238,13 +245,13 @@ void other_processes_change_it() {
     AuthStore store(directory.file());
     const auto token = add(store, "alice");
     const auto alice = log_in(store, token);
-    CHECK(store.allowed(alice));
+    CHECK(store.access(alice) == Access::allowed);
 
     Process revoke({"revoke-and-die", directory.file(), "alice"});
     const int status = revoke.wait();
     CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
-    CHECK(!store.allowed(alice));
-    CHECK(!store.authenticate(token));
+    CHECK(store.access(alice) == Access::revoked);
+    CHECK(refused(store, token));
 
     Process adds({"add-batch", directory.file(), "user"});
     CHECK(adds.wait() == 0);
@@ -350,25 +357,24 @@ void changes_that_cannot_reach_the_disk_are_not_confirmed() {
     CHECK((users(store) == std::vector<User>{{"alice", true}}));
 }
 
-void database_errors_deny() {
+void database_errors_leave_access_unknown() {
     const Directory directory;
     std::vector<std::string> lines;
     AuthStore store(directory.file(), [&](std::string_view line) { lines.emplace_back(line); });
     const auto token = add(store, "alice");
     const auto alice = log_in(store, token);
-    CHECK(!store.authenticate("unknown"));
+    CHECK(refused(store, "unknown"));
     CHECK(lines.empty()); // An ordinary refusal.
     execute(directory.file(), "ALTER TABLE users RENAME TO hidden");
-    CHECK(!store.allowed(alice));
-    CHECK(!store.authenticate(token));
-    CHECK(lines ==
-          std::vector<std::string>(2, "user database, access denied: no such table: users"));
+    CHECK(store.access(alice) == Access::unknown);
+    CHECK(store.authenticate(token) == Login(LoginError::unknown));
+    CHECK(lines == std::vector<std::string>(2, "read the user database: no such table: users"));
     CHECK(fails(store.list_users(), AuthError::failed));
     CHECK(fails(store.add_user("bob"), AuthError::failed));
     CHECK(fails(store.replace_token("alice"), AuthError::failed));
     CHECK(store.revoke_user("alice") == AuthError::failed);
     execute(directory.file(), "ALTER TABLE hidden RENAME TO users");
-    CHECK(store.allowed(alice));
+    CHECK(store.access(alice) == Access::allowed);
 }
 
 // No lookup may be denied, and no change lost, because someone else is busy.
@@ -390,7 +396,7 @@ void threads_and_processes_share_it() {
             threads.emplace_back([&, i] {
                 (void)add(store, "thread" + std::to_string(i));
                 do {
-                    CHECK(store.allowed(alice));
+                    CHECK(store.access(alice) == Access::allowed);
                     CHECK(user_of(store, token) == "alice");
                 } while (!done);
             });
@@ -472,7 +478,7 @@ int main(int argc, char** argv) {
         TEST(newer_formats_are_refused),
         TEST(a_lost_database_is_not_replaced),
         TEST(changes_that_cannot_reach_the_disk_are_not_confirmed),
-        TEST(database_errors_deny),
+        TEST(database_errors_leave_access_unknown),
         TEST(threads_and_processes_share_it),
         TEST(creation_can_race),
 #undef TEST

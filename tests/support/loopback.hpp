@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -38,21 +39,27 @@ private:
 // The token "token-alice" belongs to alice, unless she was revoked.
 class FakeIdentities final : public Identities {
 public:
-    std::optional<Identity> authenticate(std::string_view token) override;
-    bool allowed(const Identity& identity) override;
+    std::variant<Identity, LoginError> authenticate(std::string_view token) override;
+    Access access(const Identity& identity) override;
 
     void revoke(std::string_view user);
     void restore(std::string_view user);
-    int checks(std::string_view user); // Finished calls of allowed for this user.
+    void replace_token(std::string_view user); // Sessions from before are revoked.
+    void break_down(bool broken);              // Every answer is unknown meanwhile.
+    int unknown_answers();                     // Calls of access while broken down.
+    int checks(std::string_view user);         // Finished calls of access for this user.
 
     Gate login;     // Passed by every authenticate call.
-    Gate held;      // Passed by allowed for the user "held", to occupy workers.
-    Gate admission; // Passed by allowed for every other user.
+    Gate held;      // Passed by access for the user "held", to occupy workers.
+    Gate admission; // Passed by access for every other user.
 
 private:
     std::mutex mutex_;
     std::set<std::string, std::less<>> revoked_;
     std::multiset<std::string, std::less<>> checked_;
+    std::map<std::string, int, std::less<>> tokens_; // How often each was replaced.
+    bool broken_ = false;
+    int unknown_answers_ = 0;
 };
 
 class TempDirectory {

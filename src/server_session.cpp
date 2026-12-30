@@ -106,7 +106,6 @@ Server::Loop::WaitEvents Server::Loop::write_output(Connection& connection) {
         return quiet | blocked(connection, result.status);
     }
     connection.sent += result.bytes;
-    connection.progressed = true;
     if (connection.conversation.phase() == Phase::download_body &&
         !connection.conversation.advance_body(result.bytes)) {
         connection.broken = true;
@@ -174,8 +173,8 @@ Server::Loop::WaitEvents Server::Loop::read_body(Connection& connection) {
         connection.broken = true;
         return 0;
     }
-    connection.progressed = true;
     if (payload) {
+        count_payload(connection, result.bytes);
         transfer.active->fill(result.bytes);
         if (transfer.active->space().empty() || conversation.body_part() == BodyPart::digest) {
             transfer.full.push_back(std::move(*transfer.active));
@@ -219,7 +218,7 @@ Server::Loop::WaitEvents Server::Loop::write_body(Connection& connection) {
         connection.broken = true;
         return 0;
     }
-    connection.progressed = true;
+    count_payload(connection, result.bytes);
     transfer.active->drain(result.bytes);
     if (transfer.active->content().empty()) {
         transfer.active->clear();
@@ -292,17 +291,47 @@ Server::Loop::Wait Server::Loop::waits_for(const Connection& connection) const {
     }
 }
 
+Server::Loop::Stage Server::Loop::stage_of(const Connection& connection) {
+    const auto phase = connection.conversation.phase();
+    if (phase == Phase::download_body) {
+        return Stage::body; // Its digest is output too.
+    }
+    if (!connection.output.empty()) {
+        return Stage::reply;
+    }
+    return phase == Phase::upload_body        ? Stage::body
+           : phase == Phase::download_offered ? Stage::offer
+                                              : Stage::none;
+}
+
+void Server::Loop::count_payload(Connection& connection, std::size_t bytes) {
+    connection.moved += bytes;
+    connection.transferred += bytes;
+}
+
 // A partial request does not extend the idle deadline, and nothing extends the login one.
+// Only file data renews a window, and only once enough of it has moved. What exceeds that is
+// not credited to the next one.
 void Server::Loop::set_deadline(Connection& connection) {
     const auto wait = waits_for(connection);
-    const bool progressed = std::exchange(connection.progressed, false);
-    if (wait == Wait::login || (wait == connection.wait && !(wait == Wait::client && progressed))) {
+    if (wait == Wait::login) {
         return;
     }
-    connection.wait = wait;
+    const auto now = Clock::now();
+    const auto stage = stage_of(connection);
+    const auto before = std::exchange(connection.wait, wait);
+    if (stage != connection.stage || connection.moved >= min_progress) {
+        connection.stage = stage;
+        connection.moved = 0;
+        connection.window_left = limits.transfer_timeout;
+    } else if (wait == before) {
+        return;
+    } else if (before == Wait::client) {
+        connection.window_left = std::max(connection.deadline - now, Clock::duration::zero());
+    }
     connection.deadline = wait == Wait::server ? Clock::time_point::max()
-                          : wait == Wait::idle ? Clock::now() + limits.idle_timeout
-                                               : Clock::now() + limits.transfer_timeout;
+                          : wait == Wait::idle ? now + limits.idle_timeout
+                                               : now + connection.window_left;
     next_expiry = std::min(next_expiry, connection.deadline);
 }
 

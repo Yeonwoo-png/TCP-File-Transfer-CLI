@@ -88,7 +88,11 @@ class Store {
 public:
     // Creates the root if needed, locks it and recovers interrupted publications.
     // Throws std::runtime_error, having deleted nothing if the database is at fault.
-    explicit Store(std::filesystem::path root, StoreHooks hooks = {});
+    // One namespace holds at most space_per_user bytes in published files and unfinished
+    // uploads, where each file counts file_overhead more than its size.
+    explicit Store(std::filesystem::path root, StoreHooks hooks = {},
+                   std::optional<std::uint64_t> space_per_user = std::nullopt);
+    static constexpr std::uint64_t file_overhead = 4096;
     ~Store();
     Store(const Store&) = delete;
     Store& operator=(const Store&) = delete;

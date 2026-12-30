@@ -298,15 +298,22 @@ void an_invalid_limit_is_refused() {
     Store store(root.path() / "store");
     test::FakeIdentities identities;
     Limits limits;
+    const auto refused = [&](const Limits& wrong) {
+        try {
+            Server server(socket(AF_INET, SOCK_STREAM, 0), LoopbackOptions::plain(), identities,
+                          store, wrong);
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
     limits.transfers = 0;
-    bool refused = false;
-    try {
-        Server server(socket(AF_INET, SOCK_STREAM, 0), LoopbackOptions::plain(), identities, store,
-                      limits);
-    } catch (const std::invalid_argument&) {
-        refused = true;
-    }
-    CHECK(refused);
+    CHECK(refused(limits));
+    limits = {};
+    limits.min_transfer_rate = 0;
+    CHECK(refused(limits));
+    limits.min_transfer_rate = UINT64_MAX / 1'000; // Times 60'000 ms this wraps around.
+    CHECK(refused(limits));
 }
 
 // Transfers
@@ -993,21 +1000,212 @@ void a_revoked_user_is_refused_first() {
     server.await_idle();
 }
 
-void the_sweep_closes_idle_sessions_only() {
+LoopbackOptions with_fast_checks(Log log = {}) {
     LoopbackOptions options;
     options.limits.revocation_sweep = 20ms;
-    Loopback server(std::move(options));
-    Raw idle(server, "alice"), busy(server, "alice"), other(server, "bob");
-    const auto revision = busy.start_upload("a", 3);
-    server.identities.revoke("alice");
+    options.limits.buffer_size = 1000;
+    options.log = std::move(log);
+    return options;
+}
+
+// Every phase of a transfer ends, and what it held is free. Others go on.
+void a_revocation_ends_sessions_and_transfers(bool replace_token) {
+    LogLines lines;
+    Loopback server(with_fast_checks(lines.sink()));
+    const auto stored = pattern(20'000'000);
+    Files files;
+    {
+        auto client = server.login("alice");
+        CHECK(client.upload(files.write("a", stored), "stored").kind == UploadOutcome::published);
+    }
+    Raw idle(server, "alice"), waiting(server, "alice"), uploading(server, "alice"),
+        offered(server, "alice"), downloading(server, "alice"), other(server, "bob");
+    (void)waiting.start_upload("waiting", 3);
+    (void)uploading.start_upload("uploading", 5'000);
+    uploading.write(pattern(2'500));
+    CHECK(std::holds_alternative<FileInfo>(offered.ask(Download{"stored"})));
+    CHECK(std::holds_alternative<FileInfo>(downloading.ask(Download{"stored"})));
+    downloading.write(frame(Ready{}));
+    (void)downloading.take(1'000);
+    const auto revision = other.start_upload("other", 3);
+
+    replace_token ? server.identities.replace_token("alice") : server.identities.revoke("alice");
     CHECK(idle.ended());
+    CHECK(waiting.ended());
+    CHECK(uploading.ended());
+    CHECK(offered.ended());
+    server.await([](const ServerStats& now) { return now.connections == 1 && now.transfers == 1; });
+    CHECK(lines.take() == std::vector<std::string>{"revocation: stopped transfers: 4"});
+
+    other.write("abc" + digest_of("abc"));
+    CHECK(other.expect() == Message{Success{revision}});
+    if (!replace_token) {
+        server.identities.restore("alice");
+    }
+    Raw again(server, "alice"); // With the new token.
+    (void)again.start_upload("uploading", 3);
+    const int seen = server.identities.checks("alice");
+    server.await([&](const ServerStats&) { return server.identities.checks("alice") > seen + 2; });
+    CHECK(server.server().stats().transfers == 1);
+}
+
+// It is published and answered before its session closes.
+void a_revocation_spares_an_upload_that_arrived() {
+    Gate publishing;
+    publishing.close();
+    auto options = with_fast_checks();
+    options.hooks.after_step = [&](PublishStep step) {
+        if (step == PublishStep::file_synced) {
+            publishing.pass();
+        }
+    };
+    Loopback server(std::move(options));
+    Raw peer(server, "alice"), other(server, "bob");
+    const auto revision = peer.start_upload("a", 3);
+    peer.write("abc" + digest_of("abc"));
+    publishing.await_arrivals(1);
+    server.identities.revoke("alice");
     const int seen = server.identities.checks("bob");
     server.await([&](const ServerStats&) { return server.identities.checks("bob") > seen + 2; });
-    // The admitted upload still finishes, and then its session closes as well.
-    busy.write("abc" + digest_of("abc"));
-    CHECK(busy.expect() == Message{Success{revision}});
-    CHECK(busy.ended());
-    CHECK(other.ask(List{}) == Message{ListResult{}});
+    CHECK(peer.silent());
+    publishing.open();
+    CHECK(peer.expect() == Message{Success{revision}});
+    CHECK(peer.ended());
+}
+
+// Nobody is told FORBIDDEN, and what runs goes on until an answer comes.
+void a_short_database_failure_ends_nothing() {
+    Loopback server(with_fast_checks());
+    Raw peer(server, "alice"), idle(server, "alice");
+    const auto revision = peer.start_upload("a", 3);
+    Raw stranger(server);
+    std::vector<std::unique_ptr<Raw>> asking;
+    const std::vector<std::string> requests{frame(List{}), frame(Upload{"b", 1}),
+                                            frame(Download{"b"}),
+                                            "TCLI\x01\x02\x00\x00\x00\x00\x00\x02{]"s};
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        asking.push_back(std::make_unique<Raw>(server, "bob"));
+    }
+    server.identities.break_down(true);
+    stranger.write(frame(Auth{"token-alice"}));
+    CHECK(stranger.ended());
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        asking[i]->write(requests[i]);
+        CHECK(asking[i]->ended());
+    }
+    std::this_thread::sleep_for(100ms); // Several checks.
+    server.identities.break_down(false);
+    CHECK(idle.ask(List{}) == Message{ListResult{}});
+    peer.write("abc" + digest_of("abc"));
+    CHECK(peer.expect() == Message{Success{revision}});
+}
+
+// Whether the checks fail or never return makes no difference.
+void a_lasting_database_failure_ends_everything(bool hangs) {
+    LogLines lines;
+    auto options = with_fast_checks(lines.sink());
+    options.limits.unanswered_limit = 400ms;
+    Loopback server(std::move(options));
+    Raw peer(server, "alice"), idle(server, "alice");
+    (void)peer.start_upload("a", 3);
+    const auto start = std::chrono::steady_clock::now();
+    if (hangs) {
+        server.identities.admission.close();
+    } else {
+        server.identities.break_down(true);
+    }
+    CHECK(peer.ended());
+    CHECK(idle.ended());
+    const auto took = std::chrono::steady_clock::now() - start;
+    CHECK(took > 300ms && took < 900ms);
+    server.await_idle();
+    CHECK(lines.take() == std::vector<std::string>{"revocation: users could not be checked, "
+                                                   "closed sessions: 2, stopped transfers: 1"});
+    server.identities.admission.open();
+    server.identities.break_down(false);
+    Raw again(server, "alice");
+    CHECK(again.ask(List{}) == Message{ListResult{}});
+    std::this_thread::sleep_for(500ms); // The old failure does not count against it.
+    CHECK(again.ask(List{}) == Message{ListResult{}});
+    expect_no_spin(server);
+}
+
+// The limit passes while an upload is published. It is answered, and then its session ends too.
+void a_spared_session_gets_no_second_period() {
+    Gate publishing;
+    publishing.close();
+    auto options = with_fast_checks();
+    options.limits.unanswered_limit = 1s;
+    options.hooks.after_step = [&](PublishStep step) {
+        if (step == PublishStep::file_synced) {
+            publishing.pass();
+        }
+    };
+    Loopback server(std::move(options));
+    Raw peer(server, "alice"), idle(server, "alice");
+    const auto revision = peer.start_upload("a", 3);
+    peer.write("abc" + digest_of("abc"));
+    publishing.await_arrivals(1);
+    server.identities.break_down(true);
+    CHECK(idle.ended());
+    const auto start = std::chrono::steady_clock::now();
+    publishing.open();
+    CHECK(peer.expect() == Message{Success{revision}});
+    CHECK(peer.ended());
+    CHECK(std::chrono::steady_clock::now() - start < 500ms);
+}
+
+// A broken or locked database answers nobody, so the first failure ends a check.
+void a_check_stops_at_the_first_failure() {
+    auto options = with_fast_checks();
+    options.limits.revocation_sweep = 200ms;
+    Loopback server(std::move(options));
+    std::vector<std::unique_ptr<Raw>> sessions;
+    for (int i = 0; i < 10; ++i) {
+        sessions.push_back(std::make_unique<Raw>(server, "user" + std::to_string(i)));
+    }
+    server.identities.break_down(true);
+    std::this_thread::sleep_for(700ms);
+    const int answers = server.identities.unknown_answers();
+    CHECK(answers >= 1 && answers <= 5); // One for each check.
+}
+
+// The end of an upload arrives after the loop last looked, and before it handles the check
+// that found the user revoked.
+void an_upload_that_arrived_unnoticed_is_spared() {
+    static Gate loop; // Closed only while the loop is meant to stop in a read.
+    class Stopping final : public test::PlainTransport {
+    public:
+        using PlainTransport::PlainTransport;
+        IoResult read(std::span<std::byte> buffer) override {
+            const auto result = PlainTransport::read(buffer);
+            if (result.bytes == frame(Disconnect{}).size()) {
+                loop.pass();
+            }
+            return result;
+        }
+    };
+    auto options = with_fast_checks();
+    options.transports = [](int socket) { return std::make_unique<Stopping>(socket); };
+    Loopback server(std::move(options));
+    Raw peer(server, "alice"), other(server, "bob");
+    const auto revision = peer.start_upload("a", 3);
+    peer.write("a");
+    server.identities.admission.close();
+    server.identities.admission.await_arrivals(1); // The check is running.
+    server.identities.revoke("alice");
+    loop.close();
+    other.write(frame(Disconnect{}));
+    loop.await_arrivals(1);
+    const int seen = server.identities.checks("bob");
+    server.identities.admission.open();
+    server.await([&](const ServerStats&) { return server.identities.checks("bob") > seen; });
+    std::this_thread::sleep_for(50ms); // Its result is published before the bytes arrive.
+    peer.write("bc" + digest_of("abc"));
+    std::this_thread::sleep_for(50ms);
+    loop.open();
+    CHECK(peer.expect() == Message{Success{revision}});
+    CHECK(peer.ended());
 }
 
 // Storage failures
@@ -1130,27 +1328,187 @@ void slow_clients_time_out() {
     server.await_idle();
 }
 
-void progress_and_the_servers_own_work_do_not_time_out() {
+// 300 ms windows that need 300 bytes each.
+LoopbackOptions with_minimum_rate(Log log = {}) {
     LoopbackOptions options;
     options.limits.transfer_timeout = 300ms;
-    options.limits.buffer_size = 4;
-    options.limits.workers = 1;
+    options.limits.min_transfer_rate = 1'000;
+    options.limits.buffer_size = 100;
+    options.log = std::move(log);
+    return options;
+}
+
+// Writes until the server closes and returns how long that took.
+std::chrono::milliseconds dribble_until_ended(Raw& peer) {
+    const auto start = std::chrono::steady_clock::now();
+    while (peer.silent()) { // Waits for 50 ms.
+        peer.write("x");
+        CHECK(std::chrono::steady_clock::now() - start < 5s);
+    }
+    CHECK(peer.ended());
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                 start);
+}
+
+void a_dribbled_upload_times_out() {
+    LogLines lines;
+    Loopback server(with_minimum_rate(lines.sink()));
+    {
+        Raw peer(server, "alice");
+        (void)peer.start_upload("secret-name", 10'000);
+        const auto took = dribble_until_ended(peer);
+        CHECK(took > 200ms && took < 600ms);
+    }
+    server.await_idle(); // Its slot and its name are free again.
+    const auto logged = lines.take();
+    CHECK(logged.size() == 1);
+    CHECK(logged[0].starts_with("upload timed out: "));
+    CHECK(logged[0].ends_with(" bytes moved, below the minimum rate"));
+    CHECK(logged[0].find("secret-name") == std::string::npos);
+    CHECK(logged[0].find("alice") == std::string::npos);
+    Raw again(server, "alice");
+    (void)again.start_upload("secret-name", 1);
+}
+
+void a_fast_start_earns_no_credit() {
+    Loopback server(with_minimum_rate());
+    Raw peer(server, "alice");
+    (void)peer.start_upload("a", 100'000);
+    peer.write(pattern(50'000)); // Enough for 166 windows at the minimum rate.
+    CHECK(dribble_until_ended(peer) < 700ms);
+}
+
+void enough_progress_renews_the_window() {
+    Loopback server(with_minimum_rate());
+    Raw peer(server, "alice");
+    const auto bytes = pattern(4'000);
+    const auto revision = peer.start_upload("a", bytes.size());
+    const auto start = std::chrono::steady_clock::now();
+    for (std::size_t sent = 0; sent < bytes.size(); sent += 200) { // Twice the minimum rate.
+        peer.write(std::string_view(bytes).substr(sent, 200));
+        std::this_thread::sleep_for(100ms);
+    }
+    CHECK(std::chrono::steady_clock::now() - start > 3 * 300ms);
+    peer.write(digest_of(bytes));
+    CHECK(peer.expect() == Message{Success{revision}});
+}
+
+void a_dribbled_download_times_out() {
+    LogLines lines;
+    auto options = with_minimum_rate(lines.sink());
+    options.limits.buffer_size = 64 * 1024; // Fills the kernel's buffers quickly.
+    // The kernel would buffer more than this file otherwise.
+    options.transports = [](int socket) {
+        const int small = 1;
+        CHECK(::setsockopt(socket, SOL_SOCKET, SO_SNDBUF, &small, sizeof small) == 0);
+        return LoopbackOptions::plain()(socket);
+    };
+    Loopback server(std::move(options));
+    const auto bytes = pattern(20'000'000);
+    Files files;
+    {
+        auto client = server.login("alice");
+        CHECK(client.upload(files.write("a", bytes), "a").kind == UploadOutcome::published);
+    }
+    Raw peer(server, "alice");
+    CHECK(std::holds_alternative<FileInfo>(peer.ask(Download{"a"})));
+    peer.write(frame(Ready{}));
+    const auto start = std::chrono::steady_clock::now();
+    while (server.server().stats().transfers == 1) {
+        (void)peer.take(1);
+        std::this_thread::sleep_for(20ms);
+        CHECK(std::chrono::steady_clock::now() - start < 5s);
+    }
+    const auto logged = lines.take();
+    CHECK(logged.size() == 1);
+    CHECK(logged[0].starts_with("download timed out: "));
+    CHECK(logged[0].ends_with(" bytes moved, below the minimum rate"));
+}
+
+// Takes one byte every 50 ms, once a session is logged in.
+class TricklingTransport final : public test::PlainTransport {
+public:
+    using PlainTransport::PlainTransport;
+    IoResult write(std::span<const std::byte> bytes) override {
+        const auto now = std::chrono::steady_clock::now();
+        const bool slow = written_ >= frame(Success{}).size();
+        if (slow && now < next_) {
+            return {IoStatus::want_write, 0};
+        }
+        next_ = now + 50ms;
+        const auto result = PlainTransport::write(slow ? bytes.first(1) : bytes);
+        written_ += result.bytes;
+        return result;
+    }
+
+private:
+    std::size_t written_ = 0;
+    std::chrono::steady_clock::time_point next_;
+};
+
+// Control bytes earn nothing, so a reply that is read slowly has one window.
+void a_reply_has_one_window() {
+    LogLines lines;
+    auto options = with_minimum_rate(lines.sink());
+    options.limits.min_transfer_rate = 1;
+    options.transports = [](int socket) { return std::make_unique<TricklingTransport>(socket); };
     Loopback server(std::move(options));
     Raw peer(server, "alice");
-    const auto revision = peer.start_upload("a", 16);
-    for (const char byte : "abcd"s) { // Takes longer than the limit. No single gap does.
-        std::this_thread::sleep_for(100ms);
-        peer.write({&byte, 1});
+    const auto start = std::chrono::steady_clock::now();
+    peer.write(frame(List{}));
+    std::size_t received = 0;
+    while (!peer.ended()) {
+        ++received;
+        CHECK(std::chrono::steady_clock::now() - start < 5s);
     }
+    const auto took = std::chrono::steady_clock::now() - start;
+    CHECK(received > 2 && received < frame(ListResult{}).size());
+    CHECK(took > 250ms && took < 600ms);
+    CHECK(lines.take().empty()); // Not a transfer.
+}
+
+void an_unanswered_offer_is_reported() {
+    LogLines lines;
+    Loopback server(with_minimum_rate(lines.sink()));
+    Raw peer(server, "alice");
+    const auto revision = peer.start_upload("a", 3);
+    peer.write("abc" + digest_of("abc"));
+    CHECK(peer.expect() == Message{Success{revision}});
+    CHECK(std::holds_alternative<FileInfo>(peer.ask(Download{"a"})));
+    CHECK(peer.ended());
+    server.await_idle();
+    CHECK((lines.take() == std::vector<std::string>{
+                               "download timed out: 0 bytes moved, the offer was not answered"}));
+}
+
+// Both buffers are full while the only worker is held. The window neither runs nor renews.
+void a_server_wait_pauses_the_window() {
+    auto options = with_minimum_rate();
+    options.limits.workers = 1;
+    Loopback server(std::move(options));
     {
-        const HeldWorkers held(server, 1);
-        peer.write("efghijklmnop");
-        std::this_thread::sleep_for(600ms); // Both buffers are full, so the server stalls.
-        server.identities.held.open();
-        CHECK(server.server().stats().connections == 2);
-        peer.write(digest_of("abcdefghijklmnop"));
+        Raw peer(server, "alice");
+        const auto revision = peer.start_upload("a", 201);
+        {
+            const HeldWorkers held(server, 1);
+            peer.write(std::string(200, 'x'));
+            std::this_thread::sleep_for(700ms);
+            CHECK(server.server().stats().transfers == 1);
+            server.identities.held.open();
+        }
+        peer.write("x" + digest_of(std::string(201, 'x')));
         CHECK(peer.expect() == Message{Success{revision}});
     }
+    Raw peer(server, "alice");
+    (void)peer.start_upload("b", 10'000);
+    std::this_thread::sleep_for(200ms); // Two thirds of the window.
+    {
+        const HeldWorkers held(server, 1);
+        peer.write(std::string(200, 'x')); // Less than a window needs.
+        std::this_thread::sleep_for(400ms);
+        server.identities.held.open();
+    }
+    CHECK(dribble_until_ended(peer) < 250ms); // Only the last third was left.
 }
 
 // Accepting
@@ -1443,13 +1801,27 @@ int main() {
     a_complete_upload_survives_deferral();
 
     a_revoked_user_is_refused_first();
-    the_sweep_closes_idle_sessions_only();
+    a_revocation_ends_sessions_and_transfers(false);
+    a_revocation_ends_sessions_and_transfers(true);
+    a_revocation_spares_an_upload_that_arrived();
+    a_short_database_failure_ends_nothing();
+    a_lasting_database_failure_ends_everything(false);
+    a_lasting_database_failure_ends_everything(true);
+    a_spared_session_gets_no_second_period();
+    a_check_stops_at_the_first_failure();
+    an_upload_that_arrived_unnoticed_is_spared();
 
     a_definitive_publication_failure_is_answered();
     an_uncertain_commit_closes();
 
     slow_clients_time_out();
-    progress_and_the_servers_own_work_do_not_time_out();
+    a_dribbled_upload_times_out();
+    a_fast_start_earns_no_credit();
+    enough_progress_renews_the_window();
+    a_dribbled_download_times_out();
+    a_reply_has_one_window();
+    an_unanswered_offer_is_reported();
+    a_server_wait_pauses_the_window();
 
     the_connection_limit_is_not_a_spin();
     running_out_of_descriptors_is_not_a_spin();

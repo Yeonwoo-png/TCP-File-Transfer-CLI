@@ -76,7 +76,6 @@ struct Server::Loop {
     // An admitted upload or download. It holds a slot until its operation is erased. While a
     // job runs, the job owns one buffer and the staged upload or stored object.
     struct Transfer {
-        std::string user; // Counts against this user's share until the slot is free.
         std::optional<StagedUpload> staged;
         std::optional<StoredObject> object;
         std::vector<Buffer> spare;
@@ -103,12 +102,26 @@ struct Server::Loop {
         bool ok;
     };
 
+    // Workers, and the jobs that wait for them. One user has at most a share of the workers,
+    // so that slow work for one leaves the rest to the others.
+    struct Pool {
+        Pool(std::size_t threads, std::size_t user_share, const Limits& limits)
+            : workers(threads, limits.queued_jobs, limits.completions), share(user_share) {}
+
+        Workers workers;
+        const std::size_t share;
+        std::unordered_map<std::string, std::size_t> submitted; // By user, never zero.
+        std::deque<std::uint64_t> deferred;                     // Operations, oldest first.
+    };
+
     // Everything behind one request. At most one job at a time, deferred or running.
     struct Operation {
         using Handler = void (Loop::*)(Operation&, Completion&);
         enum class Job { none, deferred, running };
 
         JobId id;
+        Pool* pool = nullptr; // For all of its jobs.
+        std::string user;     // Whose share its jobs and its slot count against.
         Job job = Job::none;
         std::optional<Work> deferred;
         Handler handler = nullptr;
@@ -117,6 +130,8 @@ struct Server::Loop {
     };
 
     enum class Wait { login, idle, client, server };
+    // What a client's window is for. Each starts with a fresh one.
+    enum class Stage { none, reply, offer, body };
 
     struct Connection {
         Connection(std::uint64_t number, std::string peer, std::unique_ptr<Transport> stream,
@@ -135,9 +150,12 @@ struct Server::Loop {
         bool logged_in = false;
         bool last_reply = false; // Close once the output is written.
         bool broken = false;     // Close now.
-        bool progressed = false; // The client moved part of an exchange since the last look.
         std::uint32_t watched = 0;
         Wait wait = Wait::login;
+        Stage stage = Stage::none;
+        std::uint64_t moved = 0;       // File data in this window.
+        std::uint64_t transferred = 0; // File data in the latest transfer.
+        Clock::duration window_left{}; // While the client waits for the server.
         Clock::time_point deadline;
     };
 
@@ -152,6 +170,7 @@ struct Server::Loop {
     void add_connection(int socket, const std::string& address);
     void begin_stop();
     void expire(Clock::time_point now);
+    void report_timeout(const Connection& connection) const;
     void watch(Connection& connection, std::uint32_t events);
     void close(Connection& connection); // The reference dangles afterwards.
     Connection* find_connection(std::uint64_t id);
@@ -172,14 +191,17 @@ struct Server::Loop {
     void forbid(Connection& connection);
     void set_deadline(Connection& connection);
     [[nodiscard]] Wait waits_for(const Connection& connection) const;
+    [[nodiscard]] static Stage stage_of(const Connection& connection);
+    static void count_payload(Connection& connection, std::size_t bytes);
 
     // server_transfer.cpp. A handler may close the connection and erase the operation.
-    void finish_jobs();
+    void finish_jobs(Pool& pool);
     [[nodiscard]] std::size_t transfers_of(const std::string& user) const;
-    void retry_deferred();
+    void submit_deferred(Pool& pool);
+    void report_slow_jobs();
     void submit(Operation& operation, Work work, Operation::Handler handler);
-    Operation& create_operation(std::uint64_t connection_id);
-    Operation& begin_operation(Connection& connection);
+    Operation& create_operation(std::uint64_t connection_id, Pool& pool);
+    Operation& begin_operation(Connection& connection, Pool& pool);
     void end_operation(Operation& operation);
     void abandon_operation(Operation& operation); // Its connection is gone.
     [[nodiscard]] Operation* operation_of(const Connection& connection) const;
@@ -191,6 +213,13 @@ struct Server::Loop {
     void admit(Connection& connection, Upload request);
     void admit(Connection& connection, Download request);
     void sweep();
+    [[nodiscard]] static bool can_be_ended(const Connection& connection);
+    struct Ended {
+        std::size_t sessions = 0;
+        std::size_t transfers = 0; // Of those sessions.
+    };
+    Ended end_sessions(const std::vector<Identity>* revoked);
+    void end_unanswered_sessions();
 
     // What happens on the loop once a job has finished.
     void on_login_done(Operation& operation, Completion& done);
@@ -225,17 +254,19 @@ struct Server::Loop {
     Store& store;
     const Limits limits;
     const Log log;
-    Workers workers;
+    const std::uint64_t min_progress; // File data that earns the next window.
+    // Only asks who a user is, so that slow storage cannot delay logins and revocations.
+    Pool identity_jobs;
+    Pool storage_jobs;
 
     std::uint64_t next_id; // Shared by connections and operations, and never reused.
     std::unordered_map<std::uint64_t, std::unique_ptr<Connection>> connections;
     std::unordered_map<std::string, std::size_t> connections_from; // By address, never zero.
     std::unordered_map<std::uint64_t, std::unique_ptr<Operation>> operations;
-    std::deque<std::uint64_t> deferred;  // Operations whose job was refused, oldest first.
     // Connections that used up their turn. A set, because epoll can also report one of them and
     // so end another turn before this one is taken.
     std::set<std::uint64_t> runnable;
-    std::vector<std::byte> scratch;      // Control input. V1 never leaves any of it over.
+    std::vector<std::byte> scratch; // Control input. V1 never leaves any of it over.
 
     bool stopping = false;
     bool listening = false;
@@ -243,6 +274,9 @@ struct Server::Loop {
     Clock::time_point accept_after{};
     Clock::time_point next_accept_report{};
     Clock::time_point next_sweep;
+    // When the first check began that had no complete answer yet, or never returned.
+    std::optional<Clock::time_point> unanswered_since;
+    Clock::time_point next_job_check{};
     Clock::time_point next_expiry = Clock::time_point::max(); // No deadline is earlier.
 };
 

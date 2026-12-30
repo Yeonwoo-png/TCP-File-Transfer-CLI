@@ -14,7 +14,8 @@ trap '[ -z "$server" ] || kill "$server" 2>/dev/null; rm -rf "$work" "$data"' EX
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$work/key" \
     -subj /CN=localhost -addext subjectAltName=DNS:localhost -days 2 -out "$work/cert" 2>/dev/null
 TCLI_TOKEN=$("$bin/tcli-server" user add bench --data "$data" 2>/dev/null)
-export TCLI_TOKEN
+TCLI_LIST_TOKEN=$("$bin/tcli-server" user add lister --data "$data" 2>/dev/null)
+export TCLI_TOKEN TCLI_LIST_TOKEN
 
 echo "| Clients | MiB each | Upload MiB/s | Download MiB/s | LIST p50 ms | p99 ms | max ms | Server idle MiB | Server peak MiB |"
 echo "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"

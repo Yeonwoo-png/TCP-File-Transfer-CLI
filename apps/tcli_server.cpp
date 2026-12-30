@@ -11,6 +11,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -49,15 +50,20 @@ constexpr std::string_view usage =
     "  --listen ADDRESS            every address\n"
     "  --port PORT                 7443, or 0 for any free port\n"
     "  --max-file-size BYTES       10737418240\n"
+    "  --space-per-user BYTES      unlimited. Counts files and unfinished uploads, and 4096\n"
+    "                              more for each\n"
     "  --transfers N               16\n"
     "  --transfers-per-user N      8\n"
-    "  --workers N                 4\n"
+    "  --workers N                 8, of which one user can occupy half\n"
     "  --connections N             256\n"
     "  --connections-per-address N 32, in IPv6 for each /64 network\n"
     "  --buffer-size BYTES         65536, two for each transfer\n"
     "  --login-timeout SECONDS     10\n"
     "  --idle-timeout SECONDS      300\n"
-    "  --transfer-timeout SECONDS  60 without progress\n"
+    "  --transfer-timeout SECONDS  60, the window in which a transfer must keep up the\n"
+    "                              minimum rate\n"
+    "  --min-transfer-rate BYTES   65536 per second, approximately. A short window with a\n"
+    "                              high rate can end honest transfers\n"
     "\n"
     "--cert holds the certificate chain, the server's own first. Run every command as the\n"
     "same system user, who alone can read DIR.\n";
@@ -227,6 +233,9 @@ int serve(Arguments& arguments) {
     Limits limits;
     arguments.take_number("--max-file-size", limits.max_file_size,
                           std::numeric_limits<std::int64_t>::max());
+    std::uint64_t space_per_user = 0; // Not given.
+    arguments.take_number("--space-per-user", space_per_user,
+                          std::numeric_limits<std::int64_t>::max());
     arguments.take_number("--transfers", limits.transfers, many);
     arguments.take_number("--transfers-per-user", limits.transfers_per_user, many);
     arguments.take_number("--connections-per-address", limits.connections_per_address, many);
@@ -241,6 +250,8 @@ int serve(Arguments& arguments) {
     seconds("--login-timeout", limits.login_timeout);
     seconds("--idle-timeout", limits.idle_timeout);
     seconds("--transfer-timeout", limits.transfer_timeout);
+    // With the longest timeout this is far from overflowing.
+    arguments.take_number("--min-transfer-rate", limits.min_transfer_rate, std::uint64_t{1} << 30);
     const auto address = arguments.take("--listen").value_or("");
     const auto port = arguments.take("--port").value_or("7443");
     // getaddrinfo would accept 65537 and use port 1.
@@ -258,7 +269,8 @@ int serve(Arguments& arguments) {
     FailureLog failures(STDERR_FILENO);
     const Log log = [&failures](std::string_view line) { failures.write(line); };
     AuthStore users = open_users(data, log);
-    Store store(data / "store", {.after_step = {}, .log = log});
+    Store store(data / "store", {.after_step = {}, .log = log},
+                space_per_user > 0 ? std::optional(space_per_user) : std::nullopt);
     auto listener = listen_on(address, port);
     const int bound = port_of(listener);
     Server server(

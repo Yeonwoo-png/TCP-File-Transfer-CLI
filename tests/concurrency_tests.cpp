@@ -28,6 +28,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -113,8 +114,9 @@ std::atomic<std::uint64_t> disk_bytes_read = 0;
 Gate& after_signal = *new Gate;
 std::atomic<bool> hold_after_signal = false;
 
-// Sits between the loop and its workers. It checks every server for two rules: one job per
-// operation at a time, and no more unfinished jobs than completion slots.
+// Sits between the loop and both of its pools of workers. It checks every server for two
+// rules: one job per operation at a time, and in each pool no more unfinished jobs than
+// completion slots.
 class Dispatch {
     template <class F>
     auto locked(F action) {
@@ -126,10 +128,11 @@ public:
     void reset(std::size_t capacity) {
         const std::lock_guard lock(mutex_);
         CHECK(withheld_.empty() && !withholding_ && forged_.empty());
-        workers_ = nullptr;
+        pools_.clear();
         capacity_ = capacity;
         outstanding_.clear();
         accepted_.clear();
+        order_.clear();
         refused_.clear();
         taken_.clear();
         latest_ = {};
@@ -138,13 +141,13 @@ public:
     bool submit(Workers& workers, JobId id, Work& work) {
         // Locked throughout, so that the job cannot finish before it is counted.
         const std::lock_guard lock(mutex_);
-        workers_ = &workers;
         const bool accepted = real_submit(workers, id, work);
         latest_ = id;
         ++(accepted ? accepted_ : refused_)[id.operation];
         if (accepted) {
             CHECK(outstanding_.insert(id.operation).second);
-            CHECK(outstanding_.size() <= capacity_);
+            CHECK(++pools_[&workers] <= capacity_);
+            order_.push_back(id.operation);
         }
         changed_.notify_all();
         return accepted;
@@ -153,20 +156,21 @@ public:
     std::vector<Completion> take(Workers& workers) {
         auto fresh = real_take(workers);
         const std::lock_guard lock(mutex_);
-        workers_ = &workers;
+        auto& unfinished = pools_[&workers];
         for (const auto& id : std::exchange(forged_, {})) {
             Work nothing = [] {};
             CHECK(real_submit(workers, id, nothing));
             forged_running_.push_back(id);
         }
         std::vector<Completion> all;
-        if (delivering_) {
+        if (delivering_ && withheld_by_ == &workers) {
             delivering_ = false;
             all = std::exchange(withheld_, {});
         }
         for (auto& done : fresh) {
             if (withholding_ == done.id.operation) {
                 withholding_.reset();
+                withheld_by_ = &workers;
                 withheld_.push_back(std::move(done));
             } else {
                 all.push_back(std::move(done));
@@ -179,6 +183,7 @@ public:
                 ++forged_taken_;
             } else {
                 CHECK(outstanding_.erase(done.id.operation) == 1);
+                --unfinished;
                 ++taken_[done.id.operation];
             }
         }
@@ -193,6 +198,10 @@ public:
     }
     int accepted(const JobId& id) {
         return locked([&] { return accepted_[id.operation]; });
+    }
+    // The operations of all accepted jobs, in order.
+    std::vector<std::uint64_t> order() {
+        return locked([&] { return order_; });
     }
     int refused(const JobId& id) {
         return locked([&] { return refused_[id.operation]; });
@@ -250,7 +259,10 @@ public:
 private:
     // A wakeup may always be spurious.
     void wake() {
-        CHECK(real_signal(locked([&] { return workers_->event_fd(); }), 1) == 0);
+        const std::lock_guard lock(mutex_);
+        for (const auto& [workers, unfinished] : pools_) {
+            CHECK(real_signal(workers->event_fd(), 1) == 0);
+        }
     }
     void await(const std::function<bool()>& condition) {
         std::unique_lock lock(mutex_);
@@ -259,13 +271,15 @@ private:
 
     std::mutex mutex_;
     std::condition_variable changed_;
-    Workers* workers_ = nullptr;
+    std::map<Workers*, std::size_t> pools_; // With their unfinished jobs.
     std::size_t capacity_ = 0;
     std::set<std::uint64_t> outstanding_;
     std::map<std::uint64_t, int> accepted_, refused_, taken_;
+    std::vector<std::uint64_t> order_;
     JobId latest_{};
     std::optional<std::uint64_t> withholding_;
     bool delivering_ = false;
+    Workers* withheld_by_ = nullptr;
     std::vector<Completion> withheld_; // Used by the loop thread only, like its Workers.
     std::vector<JobId> forged_, forged_running_;
     int forged_taken_ = 0;
@@ -377,6 +391,7 @@ private:
 struct Setup {
     Limits limits;
     StoreHooks hooks = {};
+    Log log = {};
 };
 
 // A loopback server whose sockets are counted. Only what a test starts runs on its workers.
@@ -397,6 +412,7 @@ private:
         LoopbackOptions options;
         options.limits = std::move(setup.limits);
         options.hooks = std::move(setup.hooks);
+        options.log = std::move(setup.log);
         options.transports = wire.factory();
         return options;
     }
@@ -405,7 +421,7 @@ private:
 Limits small_limits() {
     Limits limits;
     limits.buffer_size = 1000;
-    limits.workers = 2;
+    limits.workers = 4;           // Two for each user.
     limits.revocation_sweep = 1h; // A sweep is a job too. Only the stress run wants it.
     return limits;
 }
@@ -475,6 +491,11 @@ public:
         return expect();
     }
     bool ended() { return !try_take(1); }
+    // The server sent nothing for a moment.
+    bool silent() {
+        pollfd wait{socket_, POLLIN, 0};
+        return ::poll(&wait, 1, 50) == 0;
+    }
 
     std::string start_upload(const std::string& name, std::uint64_t size) {
         const auto reply = ask(Upload{name, size});
@@ -529,6 +550,11 @@ private:
 // in order and this needs one more.
 void flush(Raw& bystander) {
     CHECK(std::holds_alternative<ListResult>(bystander.ask(List{})));
+}
+
+void flush_as(const Loopback& server, const std::string& user) {
+    Raw bystander(server, user);
+    flush(bystander);
 }
 
 // A complete upload and download by the real client.
@@ -655,7 +681,7 @@ void disconnects_never_exceed_the_buffer_limit() {
     constexpr std::size_t slots = 4;
     auto limits = small_limits();
     limits.transfers = slots;
-    limits.workers = slots + 1; // One stays free for the others.
+    limits.workers = 2 * (slots + 1); // One of the user's own stays free for the requests.
     Rig rig(Setup{limits});
     auto& server = rig.server;
     Raw other(server, "alice");
@@ -719,7 +745,7 @@ void a_deferred_transfer_resumes_without_traffic() {
     Raw holder(server, "held");
     Raw second(server, "alice");
     const auto& second_traffic = rig.wire.last();
-    Raw third(server, "alice");
+    Raw third(server, "bob"); // Another user, so that only the full queue can hold it back.
     const auto& third_traffic = rig.wire.last();
     const auto second_bytes = pattern(2'500, 5);
     const auto third_bytes = pattern(700, 6);
@@ -763,14 +789,14 @@ void a_deferred_transfer_resumes_without_traffic() {
     disk_writes.release();
     CHECK(third.expect() == Message{Success{third_revision}});
     CHECK(second.expect() == Message{Success{second_revision}});
-    second.expect_file("third", third_bytes);
-    third.expect_file("second", second_bytes);
+    second.expect_file("second", second_bytes);
+    third.expect_file("third", third_bytes);
     expect_nothing_left(server);
 }
 
 // 016
 
-// The queue is empty and both workers are idle, but the only completion slot belongs to a
+// The queue is empty and the other workers are idle, but the only completion slot belongs to a
 // result the loop has not handled. Its client leaving changes nothing.
 void an_unhandled_result_defers_the_next_job(bool disconnect) {
     auto limits = small_limits();
@@ -808,6 +834,163 @@ void an_unhandled_result_defers_the_next_job(bool disconnect) {
     }
     second.expect_file("second", bytes);
     expect_nothing_left(server);
+}
+
+// 024
+
+// One user's transfers stand in the disk on every worker that user can have.
+void one_users_slow_disk_leaves_the_others_alone() {
+    auto limits = small_limits();
+    limits.revocation_sweep = 20ms;
+    limits.login_timeout = 2s;
+    Rig rig(Setup{limits});
+    auto& server = rig.server;
+    Raw idle(server, "carol");
+    std::vector<std::unique_ptr<Raw>> peers;
+    for (int i = 0; i < 6; ++i) {
+        peers.push_back(std::make_unique<Raw>(server, "alice"));
+        (void)peers.back()->start_upload("a" + std::to_string(i), 2'000);
+    }
+    disk_writes.hold("alice");
+    for (auto& peer : peers) {
+        peer->write("alice" + std::string(1'995, 'x'));
+    }
+    disk_writes.await(2);
+    work_as_client(server, "bob"); // Logs in, uploads and downloads.
+    flush_as(server, "bob");
+    server.identities.revoke("carol");
+    CHECK(idle.ended());
+    CHECK(server.server().stats().transfers == 6); // Nothing of alice's moved meanwhile.
+
+    // Without any more traffic from the clients, the rest follows as jobs finish.
+    disk_writes.release();
+    for (auto& peer : peers) {
+        peer->write(digest_of("alice" + std::string(1'995, 'x')));
+        CHECK(std::holds_alternative<Success>(peer->expect()));
+    }
+    expect_nothing_left(server);
+}
+
+// Two users keep every storage worker in the disk. That is beyond the protection between
+// users, but logins and revocations have a thread of their own.
+void a_stuck_disk_spares_logins_and_revocations() {
+    auto limits = small_limits();
+    limits.revocation_sweep = 20ms;
+    Rig rig(Setup{limits});
+    auto& server = rig.server;
+    Raw idle(server, "carol");
+    std::vector<std::unique_ptr<Raw>> peers;
+    for (const auto* user : {"alice", "alice", "bob", "bob"}) {
+        peers.push_back(std::make_unique<Raw>(server, user));
+        (void)peers.back()->start_upload("a" + std::to_string(peers.size()), 2'000);
+    }
+    disk_writes.hold("stuck");
+    for (auto& peer : peers) {
+        peer->write("stuck" + std::string(1'000, 'x'));
+    }
+    disk_writes.await(4);
+    Raw visitor(server, "dave");
+    visitor.write(frame(List{}));
+    CHECK(visitor.silent()); // Every storage worker is taken.
+    server.identities.revoke("carol");
+    CHECK(idle.ended());
+    disk_writes.release();
+    CHECK(visitor.expect() == Message{ListResult{}});
+}
+
+// Jobs that wait for their user's share run in order, and never once they were cancelled.
+void held_back_jobs_keep_their_order() {
+    auto limits = small_limits();
+    limits.workers = 2; // One for each user.
+    Rig rig(Setup{limits});
+    auto& server = rig.server;
+    const auto bytes = pattern(900, 21);
+    std::vector<std::unique_ptr<Raw>> peers;
+    std::vector<JobId> jobs;
+    for (int i = 0; i < 4; ++i) {
+        peers.push_back(std::make_unique<Raw>(server, "alice"));
+        (void)peers.back()->start_upload("a" + std::to_string(i), bytes.size());
+        jobs.push_back(dispatch.latest());
+    }
+    disk_writes.hold(bytes);
+    peers[0]->write(bytes + digest_of(bytes));
+    disk_writes.await();
+    for (std::size_t i = 1; i < 4; ++i) {
+        peers[i]->write(i == 2 ? bytes : bytes + digest_of(bytes));
+        flush_as(server, "bob"); // The loop has seen it.
+        CHECK(dispatch.accepted(jobs[i]) == 1 && dispatch.refused(jobs[i]) == 0);
+    }
+    peers[2]->close(); // Its write never runs, only its cleanup.
+    flush_as(server, "bob");
+    const auto before = dispatch.order().size();
+    disk_writes.release();
+    for (const std::size_t i : {0u, 1u, 3u}) {
+        CHECK(std::holds_alternative<Success>(peers[i]->expect()));
+    }
+    expect_nothing_left(server);
+    const auto order = dispatch.order();
+    std::vector<std::uint64_t> alice(order.begin() + static_cast<std::ptrdiff_t>(before),
+                                     order.end());
+    std::erase_if(alice, [&](std::uint64_t operation) {
+        return std::ranges::none_of(jobs,
+                                    [&](const JobId& id) { return id.operation == operation; });
+    });
+    const auto op = [&](std::size_t i) { return jobs[i].operation; };
+    // The writes, then the cleanup and what followed each write.
+    CHECK((alice == std::vector{op(1), op(3), op(2), op(0), op(1), op(3)}));
+}
+
+// A client that left still occupies its user's share until the disk lets go.
+void a_disconnect_does_not_free_the_share() {
+    auto limits = small_limits();
+    limits.workers = 2;
+    Rig rig(Setup{limits});
+    auto& server = rig.server;
+    const auto bytes = pattern(900, 22);
+    auto gone = std::make_unique<Raw>(server, "alice");
+    (void)gone->start_upload("a", 5'000);
+    disk_writes.hold(bytes);
+    gone->write(bytes + bytes);
+    disk_writes.await();
+    gone.reset();
+    server.await([](const ServerStats& now) { return now.connections == 0; });
+    Raw again(server, "alice");
+    again.write(frame(List{}));
+    flush_as(server, "bob");
+    CHECK(again.silent());
+    CHECK(server.server().stats().transfers == 1);
+    disk_writes.release();
+    CHECK(again.expect() == Message{ListResult{}});
+    expect_nothing_left(server);
+    again.upload("a", bytes); // The share came back, exactly once.
+    again.expect_file("a", bytes);
+}
+
+void a_slow_job_is_reported_once() {
+    std::mutex mutex;
+    std::vector<std::string> lines;
+    auto limits = small_limits();
+    limits.slow_job = 100ms;
+    Setup setup{limits};
+    setup.log = [&](std::string_view line) {
+        const std::lock_guard lock(mutex);
+        lines.emplace_back(line);
+    };
+    Rig rig(std::move(setup));
+    auto& server = rig.server;
+    Raw peer(server, "alice");
+    const auto bytes = pattern(900, 23);
+    const auto revision = peer.start_upload("a", bytes.size());
+    disk_writes.hold(bytes);
+    peer.write(bytes + digest_of(bytes));
+    disk_writes.await();
+    std::this_thread::sleep_for(400ms);
+    {
+        const std::lock_guard lock(mutex);
+        CHECK(lines == std::vector<std::string>{"storage job: still running after 1 s"});
+    }
+    disk_writes.release();
+    CHECK(peer.expect() == Message{Success{revision}});
 }
 
 // 017
@@ -1036,8 +1219,10 @@ class Stress {
 public:
     explicit Stress(Rig& rig) : rig_(rig) {}
 
-    void run(int clients, int rounds) {
+    // Without revocations the fate of every submission is known.
+    void run(int clients, int rounds, bool revoking) {
         ++seed_;
+        revoking_ = revoking;
         std::vector<std::jthread> threads;
         for (int i = 0; i < clients; ++i) {
             threads.emplace_back([this, i, rounds] { work(static_cast<unsigned>(i), rounds); });
@@ -1053,7 +1238,8 @@ public:
         return published > 50 && finished_downloads_ > 50 && broken_downloads_ > 10 && refused_ > 0;
     }
 
-    // Every submission that reached the server whole was published, and no other was.
+    // Every submission that reached the server whole was published, and no other was. Only
+    // where a revocation may have come first, either is fine.
     void verify() {
         auto& server = rig_.server;
         std::size_t published = 0;
@@ -1084,7 +1270,8 @@ public:
     }
 
 private:
-    enum class Fate { published, discarded };
+    // Unknown when a revocation may have ended the upload before all of it arrived.
+    enum class Fate { published, discarded, unknown };
     static inline const std::array<std::string, 3> users{"alice", "bob", "carol"};
 
     std::uint64_t unique_size() { return ++files_ * 7'919 % 40'009; } // Prime, so no size repeats.
@@ -1116,7 +1303,7 @@ private:
         test::TempDirectory files;
         for (int round = 0; round < rounds;) {
             const auto& user = users[pick(users.size())];
-            const bool revoke = pick(12) == 0;
+            const bool revoke = pick(12) == 0 && revoking_;
             if (pick(2) == 0) {
                 auto client = rig_.server.client();
                 if (const auto refusal = client.login("token-" + user)) {
@@ -1171,10 +1358,9 @@ private:
                 record(user, outcome.revision_id, Fate::published);
             } else if (outcome.kind == UploadOutcome::rejected) {
                 expect_code(outcome.code);
-            } else {
-                // The sweep closed the idle session. An admitted upload always finishes.
-                CHECK(outcome.kind == UploadOutcome::failed_before_submission &&
-                      outcome.revision_id.empty());
+            } else if (CHECK(revoking_); !outcome.revision_id.empty()) { // A revocation ended it.
+                record(user, outcome.revision_id,
+                       outcome.kind == UploadOutcome::unknown ? Fate::unknown : Fate::discarded);
             }
         } else {
             fs::remove(files / "copy");
@@ -1187,7 +1373,7 @@ private:
             } else if (outcome.kind == DownloadOutcome::rejected) {
                 expect_code(outcome.code);
             } else {
-                CHECK(outcome.kind == DownloadOutcome::failed && !outcome.info);
+                CHECK(outcome.kind == DownloadOutcome::failed);
             }
         }
     }
@@ -1215,15 +1401,15 @@ private:
             const auto body = content(size) + digest_of(content(size));
             if (action <= 2) { // Stop anywhere before the end.
                 record(user, *ready->revision_id, Fate::discarded);
-                peer.write(
+                (void)peer.try_write(
                     std::string_view(body).substr(0, pick(static_cast<unsigned>(body.size()))));
             } else if (action == 3) { // Leave without the reply.
-                record(user, *ready->revision_id, Fate::published);
-                peer.write(body);
+                record(user, *ready->revision_id, revoking_ ? Fate::unknown : Fate::published);
+                (void)peer.try_write(body);
                 peer.close();
             } else {
                 record(user, *ready->revision_id, Fate::discarded);
-                peer.write(content(size) + digest_of("other"));
+                (void)peer.try_write(content(size) + digest_of("other"));
                 CHECK(peer.ended());
             }
             return;
@@ -1238,18 +1424,22 @@ private:
             return;
         }
         if (action == 5) {
-            CHECK(peer.ask(Cancel{}) == Message{Success{}});
+            const auto cancelled = peer.try_ask(Cancel{});
+            CHECK(!cancelled || *cancelled == Message{Success{}});
         } else {
             const auto bytes = content(info->file_size);
-            peer.write(frame(Ready{}));
+            (void)peer.try_write(frame(Ready{}));
             const auto part = pick(static_cast<unsigned>(bytes.size()) + 1);
-            CHECK(peer.take(part) == bytes.substr(0, part));
-            ++broken_downloads_;
+            if (const auto taken = peer.try_take(part)) {
+                CHECK(*taken == bytes.substr(0, part));
+                ++broken_downloads_;
+            }
         }
     }
 
     Rig& rig_;
     unsigned seed_ = 0; // Of the current run.
+    bool revoking_ = false;
     std::atomic<std::uint64_t> files_ = 0;
     std::atomic<int> finished_downloads_ = 0, broken_downloads_ = 0, refused_ = 0;
     std::mutex mutex_;
@@ -1279,8 +1469,9 @@ void everything_at_once() {
     const auto descriptors = open_descriptors();
 
     Stress stress(rig);
+    stress.run(16, 100, false);
     for (int run = 0; run < 3 && !stress.thorough(); ++run) {
-        stress.run(16, 200);
+        stress.run(16, 200, true);
     }
     server.await(no_connections);
     expect_nothing_left(server);
@@ -1308,6 +1499,11 @@ int main() {
                             Late::download_admission, Late::write, Late::publish, Late::read}) {
         a_late_result_misses_the_next_owner_of_the_descriptor(kind);
     }
+    one_users_slow_disk_leaves_the_others_alone();
+    a_stuck_disk_spares_logins_and_revocations();
+    held_back_jobs_keep_their_order();
+    a_disconnect_does_not_free_the_share();
+    a_slow_job_is_reported_once();
     mismatched_results_leave_the_operation_alone();
 
     a_late_admission_spares_the_new_upload();

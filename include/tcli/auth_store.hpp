@@ -40,7 +40,7 @@ class AuthStore final : public Identities {
 public:
     // A new file is readable only by its owner. One without tables counts as missing. Throws
     // std::runtime_error if the file cannot be used.
-    // The log is told when a database error denies access.
+    // The log is told when a database error leaves access unknown.
     explicit AuthStore(const std::filesystem::path& file, Log log = {},
                        IfMissing if_missing = IfMissing::create);
 
@@ -57,15 +57,15 @@ public:
     // In byte order of their names.
     [[nodiscard]] std::variant<std::vector<User>, AuthError> list_users();
 
-    // Any database error denies access.
-    [[nodiscard]] std::optional<Identity> authenticate(std::string_view token) override;
-    [[nodiscard]] bool allowed(const Identity& identity) override;
+    // Unknown after a database error.
+    [[nodiscard]] std::variant<Identity, LoginError> authenticate(std::string_view token) override;
+    [[nodiscard]] Access access(const Identity& identity) override;
 
 private:
     struct Close {
         void operator()(sqlite3* database) const;
     };
-    void report_failure(int status);
+    Access find(int status);
 
     Log log_;
     std::mutex mutex_; // Guards the connection.

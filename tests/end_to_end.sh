@@ -268,6 +268,16 @@ check "and accepted once the first is gone" has c1 log
 stop
 check "no server output holds a token" bash -c '! cat *.token | grep -qFf - every.log'
 
+# Limits for one user. Alice has more than this already.
+
+start good --space-per-user 5000 --min-transfer-rate 1000
+printf 'upload other.txt more\nlist\n' | client alice >log 2>&1
+check "a user at the limit is refused" has "Failed: NO_SPACE" log
+check "and still sees the files" has big.bin log
+stop
+check "a minimum rate of zero is a usage error" bash -c \
+    "'$bin/tcli-server' serve --data data --cert good.pem --key good.key --min-transfer-rate 0 2>/dev/null; [ \$? = 2 ]"
+
 # Signals and broken outputs
 
 start good --transfers 1
@@ -346,11 +356,14 @@ eventually grown
 kill -STOP $uploader
 check "the upload is still open" staging
 "$bin/tcli-server" user revoke carol --data data >/dev/null
-check "revocation closes only the idle session" eventually only_one
+check "revocation closes the idle session and stops the upload" eventually no_connections
+check "a stopped upload leaves no staging file" eventually no_staging
+check "the server reports it" has "revocation: stopped transfers: 1" server.log
+check "without the user's name" lacks carol server.log
 kill -CONT $uploader
 wait $uploader
-check "an admitted upload finishes after revocation" has "Uploaded admitted" log
-check "the client then reconnects and learns why" has "login: FORBIDDEN" log
+check "the client of a stopped upload is told" has "Failed: connection_lost" log
+check "and cannot go on" has "login: FORBIDDEN" log
 exec 4>&-
 
 # Unknown outcome. A locked database holds publication back until the client gives up.
@@ -380,8 +393,8 @@ if command -v sqlite3 >/dev/null; then
 
     sqlite3 data/auth.db 'ALTER TABLE users RENAME TO hidden'
     client alice <<<list >log 2>&1
-    check "an unusable user database denies access" has "login: FORBIDDEN" log
-    check "the server logs why" eventually has "user database, access denied" server.log
+    check "an unusable user database admits nobody" has "login: connection_lost" log
+    check "the server logs why" eventually has "read the user database: " server.log
     sqlite3 data/auth.db 'ALTER TABLE hidden RENAME TO users'
 else
     echo "SKIPPED: unknown outcomes and database failures need the sqlite3 command"

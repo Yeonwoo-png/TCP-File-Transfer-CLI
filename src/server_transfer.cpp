@@ -10,20 +10,23 @@ namespace {
 
 // What jobs return. A job that throws returns nothing, and what it owned is already gone.
 struct LoggedIn {
-    std::optional<Identity> identity;
+    std::variant<Identity, LoginError> outcome;
 };
 struct Checked {
-    bool allowed;
+    Access access;
 };
 struct Listed {
-    std::optional<std::variant<ListResult, RequestError, StoreError>> page; // Empty if denied.
+    Access access;
+    std::optional<std::variant<ListResult, RequestError, StoreError>> page; // Only if allowed.
 };
 template <class T>
 struct Admitted {
-    std::optional<std::variant<T, StoreError>> resource; // Empty if denied.
+    Access access;
+    std::optional<std::variant<T, StoreError>> resource; // Only if allowed.
 };
 struct Swept {
-    std::vector<Identity> denied;
+    std::vector<Identity> revoked;
+    bool complete = true;
 };
 struct Published {
     std::optional<StoreError> error;
@@ -73,8 +76,8 @@ Server::Loop::Buffer::~Buffer() {
 
 // Operations and their jobs.
 
-void Server::Loop::finish_jobs() {
-    for (auto& completion : workers.take_completions()) {
+void Server::Loop::finish_jobs(Pool& pool) {
+    for (auto& completion : pool.workers.take_completions()) {
         Completion done(std::move(completion)); // Settled at the end of each turn.
         if (done.error) {
             report(log, "run a job", describe(done.error));
@@ -84,45 +87,71 @@ void Server::Loop::finish_jobs() {
         if (place != operations.end() && place->second->id == done.id) {
             auto& operation = *place->second;
             operation.job = Operation::Job::none;
+            const auto share = pool.submitted.find(operation.user);
+            if (--share->second == 0) {
+                pool.submitted.erase(share);
+            }
             (this->*operation.handler)(operation, done);
         }
     }
-    retry_deferred(); // Settling frees capacity without a wakeup.
+    submit_deferred(pool); // Settling frees capacity without a wakeup.
 }
 
-void Server::Loop::retry_deferred() {
-    while (!deferred.empty()) {
-        auto& operation = *operations.at(deferred.front());
-        if (!workers.try_submit(operation.id, *operation.deferred)) {
+// Oldest first, but a job whose user is at the limit lets others pass.
+void Server::Loop::submit_deferred(Pool& pool) {
+    for (auto place = pool.deferred.begin(); place != pool.deferred.end();) {
+        auto& operation = *operations.at(*place);
+        const auto share = pool.submitted.find(operation.user);
+        if (share != pool.submitted.end() && share->second >= pool.share) {
+            ++place;
+            continue;
+        }
+        if (!pool.workers.try_submit(operation.id, *operation.deferred)) {
             return;
         }
-        deferred.pop_front();
+        ++pool.submitted[operation.user];
         operation.deferred.reset();
         operation.job = Operation::Job::running;
+        place = pool.deferred.erase(place);
     }
 }
 
-// Never overtakes a deferred job.
 void Server::Loop::submit(Operation& operation, Work work, Operation::Handler handler) {
     operation.handler = handler;
-    if (deferred.empty() && workers.try_submit(operation.id, work)) {
-        operation.job = Operation::Job::running;
-        return;
-    }
     operation.deferred.emplace(std::move(work));
     operation.job = Operation::Job::deferred;
-    deferred.push_back(operation.id.operation);
+    operation.pool->deferred.push_back(operation.id.operation);
+    submit_deferred(*operation.pool);
 }
 
-Server::Loop::Operation& Server::Loop::create_operation(std::uint64_t connection_id) {
+// A call that never returns cannot be stopped, and it still owns what it works on. So this
+// only tells the administrator.
+void Server::Loop::report_slow_jobs() {
+    const auto report_pool = [&](Pool& pool, const char* what) {
+        for (auto count = pool.workers.count_overdue(limits.slow_job); count > 0; --count) {
+            report(log, what,
+                   "still running after " +
+                       std::to_string(
+                           std::chrono::ceil<std::chrono::seconds>(limits.slow_job).count()) +
+                       " s");
+        }
+    };
+    report_pool(storage_jobs, "storage job");
+    report_pool(identity_jobs, "user database job");
+    next_job_check = Clock::now() + Clock::duration(limits.slow_job) / 10;
+}
+
+Server::Loop::Operation& Server::Loop::create_operation(std::uint64_t connection_id, Pool& pool) {
     const JobId id{connection_id, next_id++};
     auto operation = std::make_unique<Operation>();
     operation->id = id;
+    operation->pool = &pool;
     return *operations.emplace(id.operation, std::move(operation)).first->second;
 }
 
-Server::Loop::Operation& Server::Loop::begin_operation(Connection& connection) {
-    auto& operation = create_operation(connection.id);
+Server::Loop::Operation& Server::Loop::begin_operation(Connection& connection, Pool& pool) {
+    auto& operation = create_operation(connection.id, pool);
+    operation.user = connection.identity.user;
     connection.operation = operation.id.operation;
     return operation;
 }
@@ -149,7 +178,7 @@ void Server::Loop::abandon_operation(Operation& operation) {
         }
         return;
     }
-    std::erase(deferred, operation.id.operation);
+    std::erase(operation.pool->deferred, operation.id.operation);
     end_operation(operation);
 }
 
@@ -165,13 +194,14 @@ Server::Loop::Connection* Server::Loop::owner_of(const Operation& operation) {
 }
 
 // Login, LIST and refused requests. Every request has its user checked before the reply
-// says anything else.
+// says anything else. While that is unknown, no work starts, and the connection closes without
+// a reply, because FORBIDDEN would claim that the user was revoked.
 
 void Server::Loop::log_in(Connection& connection, std::string token) {
     auto job = [&users = identities, token = std::move(token)] {
         return LoggedIn{users.authenticate(token)};
     };
-    submit(begin_operation(connection), std::move(job), &Loop::on_login_done);
+    submit(begin_operation(connection, identity_jobs), std::move(job), &Loop::on_login_done);
 }
 
 void Server::Loop::on_login_done(Operation& operation, Completion& done) {
@@ -181,12 +211,12 @@ void Server::Loop::on_login_done(Operation& operation, Completion& done) {
         return;
     }
     auto* const result = done.result.get_if<LoggedIn>();
-    if (!result) {
+    if (!result || result->outcome == std::variant<Identity, LoginError>(LoginError::unknown)) {
         connection->broken = true;
-    } else if (!result->identity) {
+    } else if (auto* identity = std::get_if<Identity>(&result->outcome); !identity) {
         forbid(*connection);
     } else {
-        connection->identity = std::move(*result->identity);
+        connection->identity = std::move(*identity);
         connection->logged_in = true;
         reply(*connection, Success{});
     }
@@ -194,10 +224,10 @@ void Server::Loop::on_login_done(Operation& operation, Completion& done) {
 }
 
 void Server::Loop::refuse(Connection& connection, std::string_view code) {
-    auto& operation = begin_operation(connection);
+    auto& operation = begin_operation(connection, identity_jobs);
     operation.refusal = code;
     auto job = [&users = identities, identity = connection.identity] {
-        return Checked{users.allowed(identity)};
+        return Checked{users.access(identity)};
     };
     submit(operation, std::move(job), &Loop::on_refusal_checked);
 }
@@ -210,9 +240,9 @@ void Server::Loop::on_refusal_checked(Operation& operation, Completion& done) {
         return;
     }
     const auto* const result = done.result.get_if<Checked>();
-    if (!result) {
+    if (!result || result->access == Access::unknown) {
         connection->broken = true;
-    } else if (!result->allowed) {
+    } else if (result->access == Access::revoked) {
         forbid(*connection);
     } else {
         reply(*connection, ErrorReply{std::move(code)});
@@ -223,13 +253,13 @@ void Server::Loop::on_refusal_checked(Operation& operation, Completion& done) {
 void Server::Loop::list(Connection& connection, List request) {
     auto job = [&users = identities, &files = store, identity = connection.identity,
                 request = std::move(request)] {
-        Listed result;
-        if (users.allowed(identity)) {
+        Listed result{users.access(identity), std::nullopt};
+        if (result.access == Access::allowed) {
             result.page = files.list(identity.user, request);
         }
         return result;
     };
-    submit(begin_operation(connection), std::move(job), &Loop::on_list_done);
+    submit(begin_operation(connection, storage_jobs), std::move(job), &Loop::on_list_done);
 }
 
 void Server::Loop::on_list_done(Operation& operation, Completion& done) {
@@ -239,9 +269,9 @@ void Server::Loop::on_list_done(Operation& operation, Completion& done) {
         return;
     }
     auto* const result = done.result.get_if<Listed>();
-    if (!result) {
+    if (!result || result->access == Access::unknown) {
         connection->broken = true;
-    } else if (!result->page) {
+    } else if (result->access == Access::revoked) {
         forbid(*connection);
     } else if (auto* page = std::get_if<ListResult>(&*result->page)) {
         reply(*connection, std::move(*page));
@@ -253,30 +283,37 @@ void Server::Loop::on_list_done(Operation& operation, Completion& done) {
     drive(*connection);
 }
 
-// Close the idle sessions of revoked users and replaced tokens. The others are refused at
-// their next request.
+// Look for sessions and transfers of revoked users and replaced tokens.
 void Server::Loop::sweep() {
     std::set<Identity> sessions;
     for (const auto& [id, connection] : connections) {
-        if (connection->logged_in && connection->conversation.phase() == Phase::idle) {
+        if (connection->logged_in) {
             sessions.insert(connection->identity);
         }
     }
-    next_sweep = Clock::now() + limits.revocation_sweep;
+    const auto now = Clock::now();
+    next_sweep = now + limits.revocation_sweep;
     if (sessions.empty()) {
+        unanswered_since.reset();
         return;
     }
     sweeping = true;
+    unanswered_since = unanswered_since.value_or(now);
     auto job = [&authority = identities, sessions = std::move(sessions)] {
         Swept result;
         for (const auto& identity : sessions) {
-            if (!authority.allowed(identity)) {
-                result.denied.push_back(identity);
+            const auto access = authority.access(identity);
+            if (access == Access::revoked) {
+                result.revoked.push_back(identity);
+            } else if (access == Access::unknown) {
+                // The others would wait for the same broken or locked database.
+                result.complete = false;
+                break;
             }
         }
         return result;
     };
-    submit(create_operation(0), std::move(job), &Loop::on_sweep_done);
+    submit(create_operation(0, identity_jobs), std::move(job), &Loop::on_sweep_done);
 }
 
 void Server::Loop::on_sweep_done(Operation& operation, Completion& done) {
@@ -285,18 +322,67 @@ void Server::Loop::on_sweep_done(Operation& operation, Completion& done) {
     next_sweep = Clock::now() + limits.revocation_sweep;
     const auto* const result = done.result.get_if<Swept>();
     if (!result) {
-        return; // Requests are still checked one by one.
+        return;
     }
+    if (result->complete) {
+        unanswered_since.reset();
+    }
+    if (const auto ended = end_sessions(&result->revoked); ended.transfers > 0) {
+        report(log, "revocation", "stopped transfers: " + std::to_string(ended.transfers));
+    }
+}
+
+// Whether the session is idle or in a transfer that has not arrived completely. Any other gets
+// its answer first: a request has its own check, and an upload that arrived is published.
+bool Server::Loop::can_be_ended(const Connection& connection) {
+    switch (connection.conversation.phase()) {
+    case Phase::idle:
+        return connection.logged_in && connection.output.empty();
+    case Phase::upload_body:
+    case Phase::download_offered:
+    case Phase::download_body:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Closes the sessions of these identities, or all.
+Server::Loop::Ended Server::Loop::end_sessions(const std::vector<Identity>* revoked) {
     std::vector<std::uint64_t> ids;
     for (const auto& [id, connection] : connections) {
-        if (connection->logged_in && connection->conversation.phase() == Phase::idle &&
-            connection->output.empty() &&
-            std::ranges::find(result->denied, connection->identity) != result->denied.end()) {
+        if (can_be_ended(*connection) &&
+            (!revoked || std::ranges::find(*revoked, connection->identity) != revoked->end())) {
             ids.push_back(id);
         }
     }
+    Ended ended;
     for (const auto id : ids) {
-        close(*find_connection(id));
+        // The rest of an upload may have arrived unnoticed.
+        drive(*find_connection(id));
+        if (auto* connection = find_connection(id); connection && can_be_ended(*connection)) {
+            ++ended.sessions;
+            ended.transfers += connection->conversation.phase() == Phase::idle ? 0u : 1u;
+            close(*connection);
+        }
+    }
+    return ended;
+}
+
+// A revocation may have gone unseen for too long.
+void Server::Loop::end_unanswered_sessions() {
+    // The next check starts a new period, for sessions that begin after it.
+    unanswered_since.reset();
+    const auto ended = end_sessions(nullptr);
+    for (const auto& [id, connection] : connections) {
+        if (connection->logged_in) {
+            connection->last_reply = true; // It still gets the answer that is on its way.
+        }
+    }
+    if (ended.sessions > 0) {
+        report(log, "revocation",
+               "users could not be checked, closed sessions: " + std::to_string(ended.sessions) +
+                   ", stopped transfers: " + std::to_string(ended.transfers));
     }
 }
 
@@ -304,8 +390,7 @@ void Server::Loop::on_sweep_done(Operation& operation, Completion& done) {
 
 std::size_t Server::Loop::transfers_of(const std::string& user) const {
     return static_cast<std::size_t>(std::ranges::count_if(operations, [&](const auto& entry) {
-        const auto& transfer = entry.second->transfer;
-        return transfer && transfer->user == user;
+        return entry.second->transfer && entry.second->user == user;
     }));
 }
 
@@ -317,14 +402,13 @@ void Server::Loop::admit_transfer(Connection& connection, Request request,
         refuse(connection, "SERVER_BUSY");
         return;
     }
-    auto& operation = begin_operation(connection);
+    auto& operation = begin_operation(connection, storage_jobs);
     operation.transfer = std::make_unique<Transfer>();
-    operation.transfer->user = connection.identity.user;
     ++counters.transfers;
     auto job = [&users = identities, &files = store, identity = connection.identity,
                 request = std::move(request)] {
-        Admitted<T> result;
-        if (users.allowed(identity)) {
+        Admitted<T> result{users.access(identity), std::nullopt};
+        if (result.access == Access::allowed) {
             if constexpr (std::is_same_v<T, StagedUpload>) {
                 result.resource = files.begin_upload(identity.user, request);
             } else {
@@ -363,9 +447,9 @@ Server::Loop::Connection* Server::Loop::settle_admission(Operation& operation, C
         return nullptr;
     }
     end_operation(operation);
-    if (!result) {
+    if (!result || result->access == Access::unknown) {
         connection->broken = true;
-    } else if (!result->resource) {
+    } else if (result->access == Access::revoked) {
         forbid(*connection);
     } else if (const auto* code = refusal_code(std::get<StoreError>(*result->resource))) {
         reply(*connection, ErrorReply{code});
@@ -396,6 +480,7 @@ void Server::Loop::on_download_admitted(Operation& operation, Completion& done) 
 // Allocate the buffers, then let the client begin.
 void Server::Loop::offer(Operation& operation, Connection& connection, const Message& message) {
     auto& transfer = *operation.transfer;
+    connection.transferred = 0;
     try {
         transfer.spare.reserve(2);
         transfer.spare.emplace_back(counters, limits.buffer_size);
@@ -545,7 +630,7 @@ void Server::Loop::release(Operation& operation) {
     transfer.full.clear();
     transfer.spare.clear();
     if (operation.job == Operation::Job::deferred) {
-        std::erase(deferred, operation.id.operation);
+        std::erase(operation.pool->deferred, operation.id.operation);
         operation.job = Operation::Job::none;
     }
     Discard discard{std::exchange(transfer.staged, std::nullopt),

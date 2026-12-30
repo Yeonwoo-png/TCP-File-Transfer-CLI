@@ -52,23 +52,36 @@ void Gate::await_arrivals(int count) {
     CHECK(changed_.wait_for(lock, 10s, [&] { return waiting_ >= count; }));
 }
 
-std::optional<Identity> FakeIdentities::authenticate(std::string_view token) {
+std::variant<Identity, LoginError> FakeIdentities::authenticate(std::string_view token) {
     login.pass();
     constexpr auto prefix = "token-"sv;
     if (!token.starts_with(prefix)) {
-        return std::nullopt;
+        return LoginError::refused;
     }
     const std::lock_guard lock(mutex_);
+    if (broken_) {
+        return LoginError::unknown;
+    }
     std::string user(token.substr(prefix.size()));
-    return revoked_.contains(user) ? std::nullopt : std::optional(Identity{user, {}});
+    if (revoked_.contains(user)) {
+        return LoginError::refused;
+    }
+    return Identity{user, std::to_string(tokens_[user])};
 }
 
-bool FakeIdentities::allowed(const Identity& identity) {
+Access FakeIdentities::access(const Identity& identity) {
     const auto& user = identity.user;
     (user == "held" ? held : admission).pass();
     const std::lock_guard lock(mutex_);
     checked_.emplace(user);
-    return !revoked_.contains(user);
+    if (broken_) {
+        ++unknown_answers_;
+        return Access::unknown;
+    }
+    // A fixed user has no token.
+    const bool replaced =
+        !identity.credential.empty() && identity.credential != std::to_string(tokens_[user]);
+    return replaced || revoked_.contains(user) ? Access::revoked : Access::allowed;
 }
 
 void FakeIdentities::revoke(std::string_view user) {
@@ -79,6 +92,21 @@ void FakeIdentities::revoke(std::string_view user) {
 void FakeIdentities::restore(std::string_view user) {
     const std::lock_guard lock(mutex_);
     revoked_.erase(std::string(user));
+}
+
+void FakeIdentities::replace_token(std::string_view user) {
+    const std::lock_guard lock(mutex_);
+    ++tokens_[std::string(user)];
+}
+
+void FakeIdentities::break_down(bool broken) {
+    const std::lock_guard lock(mutex_);
+    broken_ = broken;
+}
+
+int FakeIdentities::unknown_answers() {
+    const std::lock_guard lock(mutex_);
+    return unknown_answers_;
 }
 
 int FakeIdentities::checks(std::string_view user) {

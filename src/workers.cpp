@@ -26,14 +26,16 @@ void Workers::Event::clear() const noexcept {
 }
 
 Workers::Workers(std::size_t threads, std::size_t queue_capacity, std::size_t completion_capacity)
-    : queue_capacity_(queue_capacity), completion_capacity_(completion_capacity) {
+    : queue_capacity_(queue_capacity), completion_capacity_(completion_capacity),
+      activities_(threads) {
     if (threads == 0 || queue_capacity == 0 || completion_capacity == 0) {
         throw std::invalid_argument("worker counts must be positive");
     }
     completed_.reserve(completion_capacity); // Publishing a result must not allocate.
     threads_.reserve(threads);
-    for (std::size_t i = 0; i < threads; ++i) {
-        threads_.emplace_back([this](const std::stop_token& stop) { run(stop); });
+    for (auto& activity : activities_) {
+        threads_.emplace_back(
+            [this, &activity](const std::stop_token& stop) { run(stop, activity); });
     }
 }
 
@@ -69,7 +71,20 @@ std::vector<Completion> Workers::take_completions() {
     return taken;
 }
 
-std::optional<Workers::Job> Workers::next(const std::stop_token& stop) {
+std::size_t Workers::count_overdue(std::chrono::steady_clock::duration age) {
+    const auto now = std::chrono::steady_clock::now();
+    std::size_t count = 0;
+    const std::lock_guard lock(mutex_);
+    for (auto& activity : activities_) {
+        if (activity.since && !activity.counted && now - *activity.since >= age) {
+            activity.counted = true;
+            ++count;
+        }
+    }
+    return count;
+}
+
+std::optional<Workers::Job> Workers::next(const std::stop_token& stop, Activity& activity) {
     std::unique_lock lock(mutex_);
     if (!work_ready_.wait(lock, stop, [this] { return !queue_.empty(); })) {
         return std::nullopt;
@@ -77,6 +92,7 @@ std::optional<Workers::Job> Workers::next(const std::stop_token& stop) {
     const bool was_full = queue_.size() == queue_capacity_;
     std::optional<Job> job(std::move(queue_.front()));
     queue_.pop_front();
+    activity = {std::chrono::steady_clock::now(), false};
     lock.unlock();
     if (was_full) {
         event_.signal();
@@ -84,8 +100,8 @@ std::optional<Workers::Job> Workers::next(const std::stop_token& stop) {
     return job;
 }
 
-void Workers::run(const std::stop_token& stop) {
-    while (auto job = next(stop)) {
+void Workers::run(const std::stop_token& stop, Activity& activity) {
+    while (auto job = next(stop, activity)) {
         Completion done(job->id, std::move(job->slot));
         try {
             done.result = job->work.held_->run();
@@ -97,6 +113,7 @@ void Workers::run(const std::stop_token& stop) {
         {
             const std::lock_guard lock(mutex_);
             completed_.push_back(std::move(done));
+            activity.since.reset();
         }
         event_.signal();
     }

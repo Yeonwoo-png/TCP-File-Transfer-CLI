@@ -302,11 +302,13 @@ struct Store::Core {
     struct Reservation {
         std::string revision_id;
         std::string storage_id;
-        std::uint64_t unwritten = 0; // Disk space promised to this upload.
-        bool uncertain = false;      // No upload owns it any more, only reconcile frees it.
+        std::uint64_t unwritten = 0;         // Disk space promised to this upload.
+        std::optional<std::uint64_t> size{}; // The whole declared file, once it was promised.
+        bool uncertain = false;              // No upload owns it any more, only reconcile frees it.
     };
 
-    Core(const std::filesystem::path& root, StoreHooks store_hooks);
+    Core(const std::filesystem::path& root, StoreHooks store_hooks,
+         std::optional<std::uint64_t> user_limit);
 
     void recover(const FileDescriptor& root);
     void set_aside(const FileDescriptor& root, const std::vector<std::string>& names,
@@ -317,6 +319,8 @@ struct Store::Core {
     std::optional<StoreError> reserve(const Key& key, const std::string& revision_id,
                                       const std::string& storage_id);
     std::optional<StoreError> promise_space(const Key& key, std::uint64_t size);
+    std::uint64_t space_unfinished(const std::string& name_space);
+    std::uint64_t space_published(std::string_view name_space);
     void wrote(const Key& key, std::uint64_t count);
     void release(const Key& key);
     void keep_uncertain(const Key& key);
@@ -345,6 +349,7 @@ struct Store::Core {
     }
 
     StoreHooks hooks;
+    const std::optional<std::uint64_t> space_per_user;
     FileDescriptor lock; // Declared before the databases so that it outlives them.
     FileDescriptor objects;
     // Separate connections let lookups proceed while a commit waits for the disk.
@@ -355,8 +360,9 @@ struct Store::Core {
     std::map<Key, Reservation> reservations;
 };
 
-Store::Core::Core(const std::filesystem::path& root, StoreHooks store_hooks)
-    : hooks(std::move(store_hooks)) {
+Store::Core::Core(const std::filesystem::path& root, StoreHooks store_hooks,
+                  std::optional<std::uint64_t> user_limit)
+    : hooks(std::move(store_hooks)), space_per_user(user_limit) {
     create_root(root);
     const auto root_directory = open_directory(root);
     lock = FileDescriptor(::openat(root_directory.get(), "store.lock",
@@ -540,24 +546,64 @@ std::optional<StoreError> Store::Core::reserve(const Key& key, const std::string
 }
 
 std::optional<StoreError> Store::Core::promise_space(const Key& key, std::uint64_t size) {
+    // With a limit for each user, one admission at a time, so that none counts another that is
+    // about to be refused.
+    std::unique_lock<std::mutex> admission;
+    if (space_per_user) {
+        admission = std::unique_lock(reader->mutex());
+        // First the unfinished uploads. One that is published in between then counts twice,
+        // which is safe, instead of not at all.
+        const auto unfinished = space_unfinished(key.first);
+        const auto used = unfinished + space_published(key.first) + file_overhead;
+        if (used > *space_per_user || size > *space_per_user - used) {
+            return StoreError::no_space;
+        }
+    }
     const std::scoped_lock guard(reservations_mutex);
     // Sum the promises before asking the filesystem. A write that lands in between is then
     // counted twice, which is safe, instead of not at all.
-    std::uint64_t promised = 0;
+    std::uint64_t own = 0;
+    std::uint64_t others = 0;
     for (const auto& [other, reservation] : reservations) {
-        promised += reservation.unwritten;
+        (other.first == key.first ? own : others) += reservation.unwritten;
     }
     struct statvfs disk{};
     if (::fstatvfs(objects.get(), &disk) != 0) {
         return failed("measure free disk space");
     }
     const std::uint64_t available = std::uint64_t{disk.f_bavail} * disk.f_frsize;
-    const std::uint64_t taken = database_reserve + promised;
-    if (taken > available || size > available - taken) {
+    const std::uint64_t taken = database_reserve + others;
+    if (taken + own > available || size > available - taken - own) {
         return StoreError::no_space;
     }
-    reservations.at(key).unwritten = size;
+    // Half for one user, so that empty promises cannot keep the disk from everyone else.
+    if (size > 0 && own + size > (available - taken) / 2) {
+        return StoreError::no_space;
+    }
+    auto& reservation = reservations.at(key);
+    reservation.unwritten = size;
+    reservation.size = size;
     return std::nullopt;
+}
+
+std::uint64_t Store::Core::space_unfinished(const std::string& name_space) {
+    const std::scoped_lock guard(reservations_mutex);
+    std::uint64_t space = 0;
+    for (const auto& [other, reservation] : reservations) {
+        if (other.first == name_space && reservation.size) {
+            space += *reservation.size + file_overhead;
+        }
+    }
+    return space;
+}
+
+// The caller holds the reader's mutex.
+std::uint64_t Store::Core::space_published(std::string_view name_space) {
+    Statement query(*reader, "SELECT count(*), coalesce(sum(file_size), 0) FROM objects "
+                             "WHERE namespace = ?1");
+    query.blob(1, name_space).step();
+    return static_cast<std::uint64_t>(query.integer_at(0)) * file_overhead +
+           static_cast<std::uint64_t>(query.integer_at(1));
 }
 
 void Store::Core::wrote(const Key& key, std::uint64_t count) {
@@ -813,8 +859,9 @@ std::optional<std::size_t> StoredObject::read(std::span<std::byte> buffer) {
     return static_cast<std::size_t>(count);
 }
 
-Store::Store(std::filesystem::path root, StoreHooks hooks)
-    : core_(std::make_shared<Core>(root, std::move(hooks))) {}
+Store::Store(std::filesystem::path root, StoreHooks hooks,
+             std::optional<std::uint64_t> space_per_user)
+    : core_(std::make_shared<Core>(root, std::move(hooks), space_per_user)) {}
 Store::~Store() = default;
 
 std::variant<StagedUpload, StoreError> Store::begin_upload(std::string_view name_space,

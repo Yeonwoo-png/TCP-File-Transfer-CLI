@@ -91,6 +91,9 @@ const fs::path* disk_filler = nullptr;
 // Holds one thread inside a WAL synchronization.
 enum class Gate { open, armed, entered };
 std::atomic<Gate> wal_gate = Gate::open;
+// Holds the thread that ends the nth read of a database from now. Zero holds none.
+std::atomic<int> hold_at_read_end = 0;
+std::atomic<Gate> read_gate = Gate::open;
 
 sqlite3_vfs* real_vfs = nullptr;
 enum FileKind { main_file, wal_file, journal_file };
@@ -146,7 +149,14 @@ int faulty_shm_lock(sqlite3_file* file, int offset, int count, int flags) {
         // Both copies of the 48-byte header.
         std::fill_n(static_cast<volatile unsigned char*>(index), 96, static_cast<unsigned char>(0));
     }
-    return real.xShmLock(file, offset, count, flags);
+    const int result = real.xShmLock(file, offset, count, flags);
+    if (flags == (SQLITE_SHM_UNLOCK | SQLITE_SHM_SHARED) && hold_at_read_end > 0 &&
+        --hold_at_read_end == 0) {
+        read_gate = Gate::entered;
+        read_gate.notify_all();
+        read_gate.wait(Gate::entered);
+    }
+    return result;
 }
 
 template <FileKind kind>
@@ -497,7 +507,7 @@ void test_space_is_promised_to_active_uploads() {
     Store store(temp.store());
     struct statvfs disk{};
     CHECK(::statvfs(temp.store().c_str(), &disk) == 0);
-    const std::uint64_t most = disk.f_bavail * disk.f_frsize / 5 * 3;
+    const std::uint64_t most = disk.f_bavail * disk.f_frsize / 5 * 2; // Of the half one user has.
     CHECK(begin_error(store, "huge", INT64_MAX) == StoreError::no_space);
     {
         const auto first = begin(store, "first", most);
@@ -1334,21 +1344,200 @@ void test_failed_synchronization_is_not_published() {
     put(store, "a", "fresh");
 }
 
+// Leaves name reserved by an uncertain commit, with the database working again.
+void leave_uncertain(Store& store, const std::string& name) {
+    auto upload = begin(store, name, 3);
+    CHECK(!upload.write(bytes_of("abc")));
+    wal_fault = WalFault::dead_after_sync;
+    CHECK(upload.publish(digest_of("abc")) == StoreError::uncertain);
+    repair_wal();
+}
+
+constexpr std::uint64_t database_reserve = 16 * 1024 * 1024; // Never given to uploads.
+
 void test_written_bytes_are_no_longer_promised() {
     TempRoot temp;
     Store store(temp.store());
     fake_disk = true;
-    constexpr std::uint64_t database_reserve = 16 * 1024 * 1024; // Never given to uploads.
-    fake_available = database_reserve + 100;
+    fake_available = database_reserve + 200;
     auto first = begin(store, "first", 60);
     CHECK(begin_error(store, "second", 41) == StoreError::no_space);
     CHECK(!first.write(bytes_of(std::string(60, 'x'))));
-    fake_available = database_reserve + 40;
+    fake_available = database_reserve + 80;
     CHECK(begin_error(store, "second", 41) == StoreError::no_space);
     CHECK(!begin_error(store, "second", 40));
     fake_available = database_reserve - 1;
     CHECK(begin_error(store, "second", 0) == StoreError::no_space);
     fake_disk = false;
+}
+
+// The sizes of decision 023, in units instead of GiB.
+void test_one_user_is_promised_half() {
+    TempRoot temp;
+    Store store(temp.store());
+    fake_disk = true;
+    fake_available = database_reserve + 40;
+    CHECK(begin_error(store, "all", 21, "alice") == StoreError::no_space);
+    std::vector<StagedUpload> alice;
+    for (int i = 0; i < 4; ++i) {
+        alice.push_back(begin(store, "a" + std::to_string(i), 5, "alice"));
+    }
+    CHECK(begin_error(store, "more", 1, "alice") == StoreError::no_space);
+    CHECK(!begin_error(store, "empty", 0, "alice")); // Promises nothing.
+    CHECK(begin_error(store, "b", 11, "bob") == StoreError::no_space);
+    {
+        const auto bob = begin(store, "b", 10, "bob");
+        CHECK(begin_error(store, "more", 1, "bob") == StoreError::no_space);
+        CHECK(begin_error(store, "c", 6, "carol") == StoreError::no_space);
+        CHECK(!begin_error(store, "c", 5, "carol"));
+    }
+    alice.pop_back();
+    CHECK(!begin_error(store, "more", 5, "alice")); // Given back.
+    // Others can use the space up later, but an admitted upload goes on.
+    fake_available = database_reserve;
+    CHECK(!alice[0].write(bytes_of("12345")));
+    CHECK(!alice[0].publish(digest_of("12345")));
+    fake_disk = false;
+}
+
+void test_the_space_of_one_user_is_limited() {
+    constexpr auto overhead = Store::file_overhead;
+    TempRoot temp;
+    std::uint64_t used = 0;
+    {
+        Store store(temp.store(), {}, 3 * overhead + 100);
+        CHECK(begin_error(store, "large", 2 * overhead + 101) == StoreError::no_space);
+        put(store, "a", std::string(60, 'x'));
+        {
+            auto upload = begin(store, "b", 40);
+            CHECK(!upload.write(bytes_of(std::string(39, 'x')))); // Still counts, though written.
+            CHECK(begin_error(store, "c", 1) == StoreError::no_space);
+            CHECK(!begin_error(store, "c", 0));
+            CHECK(!begin_error(store, "c", 1'000, "bob")); // Has a limit of their own.
+        }
+        CHECK(!begin_error(store, "b", 40)); // All of it is free again.
+        put(store, "empty", "");
+        put(store, "another", "");
+        CHECK(begin_error(store, "last", 0) == StoreError::no_space); // Empty files count too.
+        used = 3 * overhead + 60;
+    }
+    {
+        Store store(temp.store(), {}, overhead); // Less than is there.
+        CHECK(content_of(store, "a") == std::string(60, 'x'));
+        CHECK(begin_error(store, "last", 0) == StoreError::no_space);
+        const auto page = store.list("alice", {});
+        CHECK(std::get<ListResult>(page).entries.size() == 3);
+    }
+    Store store(temp.store(), {}, used + overhead + 1);
+    CHECK(begin_error(store, "last", 2) == StoreError::no_space);
+    put(store, "last", "1");
+}
+
+void test_an_uncertain_upload_counts_until_settled() {
+    TempRoot temp;
+    Store store(temp.store(), {}, 2 * Store::file_overhead + 6);
+    put(store, "before", "abc");
+    leave_uncertain(store, "a");
+    CHECK(begin_error(store, "b", 3) == StoreError::no_space);
+    CHECK(!begin_error(store, "a", 3)); // Settles it. The commit did not happen.
+    CHECK(!begin_error(store, "b", 3));
+}
+
+// The published files were just counted when another upload is published. It must have been
+// counted before.
+void test_an_upload_published_during_admission_counts() {
+    TempRoot temp;
+    Store store(temp.store(), {}, Store::file_overhead + 3);
+    auto upload = begin(store, "a", 3);
+    CHECK(!upload.write(bytes_of("abc")));
+    std::optional<StoreError> refused;
+    hold_at_read_end = 2; // The first read looks for the name.
+    std::thread admission([&] { refused = begin_error(store, "b", 0); });
+    read_gate.wait(Gate::open);
+    CHECK(!upload.publish(digest_of("abc")));
+    read_gate = Gate::open;
+    read_gate.notify_all();
+    admission.join();
+    CHECK(refused == StoreError::no_space);
+}
+
+// Either limit has room for one of them.
+void test_racing_uploads_get_one_place(bool total) {
+    TempRoot temp;
+    Store store(temp.store(), {}, total ? std::optional(Store::file_overhead + 10) : std::nullopt);
+    fake_disk = true;
+    fake_available = database_reserve + (total ? 1'000 : 20);
+    constexpr int threads_count = 8;
+    for (int round = 0; round < 200; ++round) {
+        std::vector<std::variant<StagedUpload, StoreError>> results;
+        for (int i = 0; i < threads_count; ++i) {
+            results.emplace_back(StoreError::failed);
+        }
+        std::barrier together(threads_count);
+        {
+            std::vector<std::jthread> threads;
+            for (int i = 0; i < threads_count; ++i) {
+                threads.emplace_back([&, i] {
+                    together.arrive_and_wait();
+                    results[static_cast<std::size_t>(i)] =
+                        store.begin_upload("alice", Upload{std::to_string(i), 10});
+                });
+            }
+        }
+        CHECK(std::ranges::count_if(results, [](const auto& result) {
+                  return std::holds_alternative<StagedUpload>(result);
+              }) == 1);
+    }
+    fake_disk = false;
+}
+
+// An upload that is refused never makes another one fail.
+void test_a_refused_upload_takes_nothing() {
+    TempRoot temp;
+    Store store(temp.store(), {}, 1'000'000);
+    put(store, "published", "abc");
+    std::atomic<bool> done = false;
+    std::jthread large([&] {
+        while (!done) {
+            CHECK(begin_error(store, "large", 40'000'000) == StoreError::no_space);
+            CHECK(begin_error(store, "published", 40'000'000) == StoreError::already_exists);
+        }
+    });
+    for (int i = 0; i < 1'000; ++i) {
+        CHECK(!begin_error(store, "small", 10));
+    }
+    done = true;
+}
+
+void test_racing_uploads_stay_within_the_limits() {
+    constexpr auto overhead = Store::file_overhead;
+    TempRoot temp;
+    Store store(temp.store(), {}, 10 * (overhead + 100));
+    std::atomic<int> published = 0;
+    {
+        std::vector<std::jthread> threads;
+        for (int i = 0; i < 8; ++i) {
+            threads.emplace_back([&, i] {
+                for (int turn = 0; turn < 10; ++turn) {
+                    const auto name = std::to_string(i) + "-" + std::to_string(turn);
+                    auto result = store.begin_upload("alice", Upload{name, 100});
+                    if (auto* upload = std::get_if<StagedUpload>(&result)) {
+                        const std::string bytes(100, 'x');
+                        CHECK(!upload->write(bytes_of(bytes)));
+                        CHECK(!upload->publish(digest_of(bytes)));
+                        ++published;
+                    } else {
+                        CHECK(std::get<StoreError>(result) == StoreError::no_space);
+                    }
+                }
+            });
+        }
+    }
+    CHECK(published <= 10);
+    while (!begin_error(store, "rest" + std::to_string(published), 100)) {
+        put(store, "rest" + std::to_string(published++), std::string(100, 'x'));
+    }
+    CHECK(published == 10);
 }
 
 void test_reported_failure_that_committed_is_a_success() {
@@ -1382,15 +1571,6 @@ void test_recovered_commit_must_reach_the_database_file() {
     database_sync_fails = false;
     CHECK(begin_error(store, "a") == StoreError::already_exists);
     CHECK(content_of(store, "a") == "abc");
-}
-
-// Leaves name reserved by an uncertain commit, with the database working again.
-void leave_uncertain(Store& store, const std::string& name) {
-    auto upload = begin(store, name, 3);
-    CHECK(!upload.write(bytes_of("abc")));
-    wal_fault = WalFault::dead_after_sync;
-    CHECK(upload.publish(digest_of("abc")) == StoreError::uncertain);
-    repair_wal();
 }
 
 void test_reconciling_a_committed_upload_keeps_it() {
@@ -1528,6 +1708,14 @@ int main() {
     test_database_files_are_private();
     test_failed_synchronization_is_not_published();
     test_written_bytes_are_no_longer_promised();
+    test_one_user_is_promised_half();
+    test_the_space_of_one_user_is_limited();
+    test_an_uncertain_upload_counts_until_settled();
+    test_an_upload_published_during_admission_counts();
+    test_racing_uploads_get_one_place(false);
+    test_racing_uploads_get_one_place(true);
+    test_a_refused_upload_takes_nothing();
+    test_racing_uploads_stay_within_the_limits();
     test_reported_failure_that_committed_is_a_success();
     test_recovered_commit_must_reach_the_database_file();
     test_reconciling_a_committed_upload_keeps_it();

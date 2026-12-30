@@ -312,32 +312,35 @@ std::variant<std::vector<User>, AuthError> AuthStore::list_users() {
     return users;
 }
 
-std::optional<Identity> AuthStore::authenticate(std::string_view token) {
+std::variant<Identity, LoginError> AuthStore::authenticate(std::string_view token) {
     const auto hash = hash_of(token);
     const std::lock_guard lock(mutex_);
     Statement select(database_.get(),
                      "SELECT name, token_hash FROM users WHERE token_hash = ?1 AND revoked = 0");
-    if (const int status = select.bind(1, hash).step(); status != SQLITE_ROW) {
-        report_failure(status);
-        return std::nullopt;
+    if (const auto found = find(select.bind(1, hash).step()); found != Access::allowed) {
+        return found == Access::revoked ? LoginError::refused : LoginError::unknown;
     }
     return Identity{select.text(0), select.blob(1)};
 }
 
-bool AuthStore::allowed(const Identity& identity) {
+Access AuthStore::access(const Identity& identity) {
     const std::lock_guard lock(mutex_);
     Statement select(database_.get(),
                      "SELECT 1 FROM users WHERE name = ?1 AND token_hash = ?2 AND revoked = 0");
-    const int status = select.bind(1, identity.user).bind_blob(2, identity.credential).step();
-    report_failure(status);
-    return status == SQLITE_ROW;
+    return find(select.bind(1, identity.user).bind_blob(2, identity.credential).step());
 }
 
-// Rows and their absence are answers, not failures. The caller holds the mutex.
-void AuthStore::report_failure(int status) {
-    if (status != SQLITE_ROW && status != SQLITE_DONE) {
-        report(log_, "user database, access denied", sqlite3_errmsg(database_.get()));
+// What the first step of a lookup says. Rows and their absence are answers, everything else is
+// a failure. The caller holds the mutex.
+Access AuthStore::find(int status) {
+    if (status == SQLITE_ROW) {
+        return Access::allowed;
     }
+    if (status == SQLITE_DONE) {
+        return Access::revoked;
+    }
+    report(log_, "read the user database", sqlite3_errmsg(database_.get()));
+    return Access::unknown;
 }
 
 } // namespace tcli

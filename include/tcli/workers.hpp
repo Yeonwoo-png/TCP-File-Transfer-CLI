@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <concepts>
 #include <condition_variable>
 #include <cstddef>
@@ -140,6 +141,10 @@ public:
     // Clears the wakeup, then returns every published result in completion order.
     [[nodiscard]] std::vector<Completion> take_completions();
 
+    // How many jobs have been running for at least this long and were not counted before.
+    // Time in the queue does not count.
+    [[nodiscard]] std::size_t count_overdue(std::chrono::steady_clock::duration age);
+
     // Frees the job's completion slot. Letting the completion go out of scope does the same.
     static void settle(Completion completion) { static_cast<void>(completion); }
 
@@ -158,8 +163,14 @@ private:
         Work work;
     };
 
-    std::optional<Job> next(const std::stop_token& stop);
-    void run(const std::stop_token& stop);
+    // What one thread is doing. Guarded by the mutex.
+    struct Activity {
+        std::optional<std::chrono::steady_clock::time_point> since; // Empty while idle.
+        bool counted = false;
+    };
+
+    std::optional<Job> next(const std::stop_token& stop, Activity& activity);
+    void run(const std::stop_token& stop, Activity& activity);
 
     const std::size_t queue_capacity_;
     const std::size_t completion_capacity_;
@@ -169,6 +180,7 @@ private:
     std::condition_variable_any work_ready_;
     std::deque<Job> queue_;
     std::vector<Completion> completed_;
+    std::vector<Activity> activities_;  // One for each thread. Never resized.
     std::vector<std::jthread> threads_; // Last, so destruction joins before anything else goes.
 };
 

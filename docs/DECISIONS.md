@@ -1,6 +1,6 @@
 # TCP Transfer CLI — decision log
 
-Decisions 001–018 remain in force. On 17 December 2026 the owner approved [P1](PROTOCOL.md) and [P2–P3](ARCHITECTURE.md) with two clarifications. Decision 007 takes precedence over STORE_FAILED on any digest mismatch. Under decision 003, every pending write must complete successfully before final verification and publication. On 21 December 2026 the owner approved decision 018, which changes the codec interface and the ERROR code for a field of the wrong JSON type. Frame bytes are unchanged. Decision 019 is deferred and changes nothing yet. On 29 December 2026 the owner approved decision 020, which changes recovery in P2.
+Decisions 001–018 remain in force. On 17 December 2026 the owner approved [P1](PROTOCOL.md) and [P2–P3](ARCHITECTURE.md) with two clarifications. Decision 007 takes precedence over STORE_FAILED on any digest mismatch. Under decision 003, every pending write must complete successfully before final verification and publication. On 21 December 2026 the owner approved decision 018, which changes the codec interface and the ERROR code for a field of the wrong JSON type. Frame bytes are unchanged. Decision 019 is deferred and changes nothing yet. On 29 December 2026 the owner approved decision 020, which changes recovery in P2. On the same day the owner approved decisions 021–024, which change timeouts, revocation, the space one user can take and the worker queue of decision 014.
 
 ## 001 · Create-only uploads in the first milestone
 
@@ -214,7 +214,7 @@ Do not queue the request, allocate payload buffers or retain a filename reservat
 
 ## 014 · Shared bounded FIFO worker queue
 
-**Accepted · 16 December 2026**
+**Accepted · 16 December 2026. Amended by decision 024 · 29 December 2026**
 
 All workers draw jobs from one bounded FIFO queue. A mutex protects the queue and idle workers wait on a condition variable. Workers remove jobs in enqueue order, release the mutex before doing I/O and leave all client socket operations to the event loop. Several workers can finish in a different order.
 
@@ -331,3 +331,107 @@ Recovery now moves these objects to `store/lost/` and logs how many. If a restor
 - Lose the log of the database after acknowledged uploads. No file is deleted, and restoring the database with its log makes them available again.
 - Interrupt recovery at any synchronization. Every object still exists, and the next recovery completes.
 - Block the move with a file, a link, an object of the same name or a failing disk. The object stays, and the server starts and logs it.
+
+## 021 · Require a minimum transfer rate
+
+**Accepted · 29 December 2026**
+
+The standard for this decision and the related ones: one authenticated user, whether faulty, selfish or using a leaked token, must not deny service to other users. Limits count per user across all connections and tokens. Several users acting together are out of scope.
+
+Any byte used to renew the 60-second transfer timeout, so one byte a minute could hold a transfer slot for years. Now a client must keep up a minimum rate, measured in windows.
+
+- **Window.** A window is `--transfer-timeout` long, 60 seconds by default. The minimum progress is that length times `--min-transfer-rate`, by default 65,536 bytes per second, so 3.75 MiB. Moving that much file data starts a new window. Any excess is not carried over. If less than the minimum remains, the transfer has to finish within the current window.
+- **Fixed steps.** Sending READY, sending FILE_INFO, waiting for the client's READY or CANCEL, and the body with its digest each start with one fresh window. Only the body can renew it. Control bytes never do.
+- **Server waits.** The window pauses while the client can do nothing because both upload buffers are full or no download data is ready. It continues with the same time left and the same progress.
+- **Expiry.** The server closes the connection, as decision 007 requires for a timeout. It logs one line with the direction, the bytes moved and the reason, but no user name, file name or credential. The existing limit on log lines applies.
+- **Configuration.** The server refuses to start if the rate is not positive or if rate times window overflows.
+
+**Reasoning.** A window needs one counter and one saved duration per connection, and it scales with the file size. An average since the start would let a fast beginning pay for hours of dribbling. A fixed maximum duration would end honest large files, which cannot resume. Evicting the slowest transfer could end one that is nearly complete.
+
+**Tradeoff.** A client at exactly the minimum can still hold a slot for about 45 hours with a 10 GiB file. The limit on transfers per user is what keeps slots free for others. The rate is approximate: a download counts bytes that the kernel accepted, which arrive in bursts, and a short window makes that worse. A disk that never answers still holds a slot, as decision 024 explains.
+
+**Acceptance criteria**
+
+- Send or receive one byte at a time below the minimum. The transfer ends after one window and its slot and name become free.
+- Start fast, then dribble. The early speed earns no extra time.
+- Fill both buffers repeatedly while the disk is held. Each wait preserves the time left and the progress, and a wait longer than the window does not end the transfer.
+- Read a reply one byte at a time. It does not extend the step.
+- Measure in both directions at default settings with a deliberately slow peer. At 96 KiB/s a transfer is never cut off. At 32 KiB/s it is always cut off within three windows of client time. Record the actual cutoff in MEASUREMENTS.md. If downloads fail, try `TCP_NOTSENT_LOWAT` and return to the owner before changing the default.
+
+## 022 · Stop active transfers after a revocation
+
+**Accepted · 29 December 2026**
+
+Revoking a user or replacing a token used to let admitted transfers finish. With a leaked token, a download could go on for hours. The regular check of idle sessions now covers active transfers too and stops those whose identity is revoked. It runs about every 5 seconds.
+
+- **Three answers.** An authorization check returns Allowed, Revoked or Unknown. Revoked covers a replaced token. Unknown means that the user database could not answer. Login tells a wrong token from Unknown in the same way.
+- **New work.** On Unknown, a login or request is refused by closing the connection without a reply. FORBIDDEN is only for a definite denial.
+- **Existing sessions.** While checks give no complete answer, idle sessions and active transfers continue for up to 60 seconds, counted from the start of the first such check. If no check has completed by then, the server closes them. This covers a check that returns Unknown and one that never returns. Only a check that completes with definite answers ends the period. The 60 seconds are not configurable.
+- **One check at a time.** A check ends at its first Unknown, because the fault concerns the database and not one user. Sessions already found to be revoked are still stopped.
+- **Uploads that arrived completely.** Once the last digest byte has arrived, the upload is verified and published as decision 003 requires. The connection stays open to send the result, then closes. Every other transfer stops, including a download that lacks only its digest.
+- **Log.** Each check that stops transfers writes one line with their number and no names.
+
+**Reasoning.** A revocation should contain a leaked token without a second command that the administrator has to remember. Stopping everything at the first Unknown would let a brief database fault end every transfer. Waiting without a limit would let a lasting fault cancel the revocation.
+
+**Tradeoff.** Replacing a token as a routine also stops that user's transfers. An upload that completes between the revocation and the next check is still published. If the user database stays unreadable, honest transfers end too, although by then no new request would be accepted either.
+
+The check does not wait for slow storage, because [decision 024](#024--keep-slow-storage-from-blocking-other-users) gives it a queue of its own.
+
+**Acceptance criteria**
+
+- Revoke a user during an upload and a download, and replace a token likewise. Both end at the next check, and their slots, names and promised space become free. Other users' transfers and sessions with the new token continue.
+- Revoke after the last digest byte but before publication. The client receives SUCCESS, then the connection closes.
+- Make the user database unreadable. Logins and requests close without FORBIDDEN, and transfers continue. Restore it within 60 seconds and they finish. Leave it and they end. A check that never returns ends them after the same time.
+- With many sessions and a locked database, one check waits for at most one lookup.
+
+## 023 · Limit the disk space of one user
+
+**Accepted · 29 December 2026**
+
+The server used to compare only the total of all promised space with the free space. One user could declare eight files of 10 GiB, send nothing and hold 80 GiB, so that others got NO_SPACE. Reconnecting renewed this without end. The standard is that of decision 021.
+
+- **Share of the promises.** The promised space of one user, including the new upload, may be at most half of what is available to that user: the free space, less the 16 MiB database reserve, less the space promised to other users. The half is not configurable. The check of the total stays.
+- **Optional total.** `--space-per-user BYTES` limits what one user has in the store, with the same limit for everyone. It is off by default. It counts published files and the full declared size of each unfinished upload, including one whose commit is uncertain. Every file counts 4 KiB more than its size. Files in `store/lost/` have no owner and do not count.
+- **At admission only.** An upload that was admitted is never stopped by either limit. Lowering the total deletes nothing and leaves LIST and downloads alone.
+- **Refusal.** Both limits answer NO_SPACE before READY and keep the session. The protocol does not change.
+
+**Reasoning.** A share adapts to the size of the disk, where a fixed number of bytes would be too much on a small one and too little on a large one. Promising space only as data arrives would make empty declarations free, but honest uploads could fail near their end and cannot resume. The extra 4 KiB keeps empty files from being free. The total is computed from the records at each admission, because a stored sum could drift from them.
+
+**Tradeoff.** A file larger than half of the available space is refused even if nobody else uses the server. Exempting a first upload would let one empty declaration block a nearly full disk again. Without the optional total one user can still fill the disk with real files, and there is no command to delete them. That is an exception to the standard, because any default would be a guess that leaves honest users stuck. NO_SPACE does not say which limit applied. An upload may count twice for a moment while it is published, which can refuse another one near the limit but never lets the total be exceeded.
+
+**Acceptance criteria**
+
+- With 40 GiB available, one user can promise 20 GiB in any number of uploads and no more. A second user can then still promise 10 GiB.
+- Race uploads of one user on several connections. Their promises never exceed the share, nor their files the total.
+- Write part of an upload under a total. The written part still counts. Abort it, and all of it is free again.
+- Leave a commit uncertain. It counts until it is settled.
+- Create empty files under a total. They are refused once their 4 KiB each reach it.
+- Restart with a lower total than a user already has. LIST and downloads work, and uploads get NO_SPACE.
+
+## 024 · Keep slow storage from blocking other users
+
+**Accepted · 29 December 2026**
+
+All jobs used to share one queue and four workers, and each transfer can have one job in progress. One user's eight transfers could occupy every worker with slow disk work. Others could then neither log in nor start a request, and revocations were not noticed. The standard is that of decision 021.
+
+- **Identity jobs have their own queue** with one thread. These are logins, the regular check for revocations and the check before a request is refused. They read only the user database.
+- **Storage jobs of one user** run on at most half of the workers, rounded down but at least one. This includes admission, LIST, and the publication and cleanup of transfers whose client has gone. The default number of workers rises from 4 to 8, so one user can still occupy four.
+- **Order.** The event loop holds back jobs of a user who is at the limit and starts the oldest job of a user who is not. Each user's jobs keep their order. Holding a job back counts as a server wait under decision 021.
+- **Login limit.** Waiting for the login check still counts toward the 10 seconds. That limit protects the server from connections that have not logged in, so it does not follow the rule for server waits.
+- **A storage call that does not return.** The server logs one line once a job has run for 60 seconds, and nothing else. The transfer keeps its slot, buffers and name until the call returns or the server restarts.
+
+This amends decision 014, which put all jobs in one first-in, first-out queue. Its other rules and decisions 015–017 apply to both queues. It also settles the point left open in decision 022.
+
+**Reasoning.** More workers in one queue would help only while their number stays above the number of transfers. Priority in one queue does not help once every worker is waiting for the disk. A queue for identity jobs alone would let others log in and then wait for everything else. One identity thread is enough, because the user database answers one lookup at a time. A thread that waits in the kernel cannot be cancelled and still owns its buffer and file, so freeing its slot would break decisions 003 and 012.
+
+**Tradeoff.** All users still share one disk, and publications share one database writer. Others can be slowed down, but not kept from the workers. A user's own LIST waits behind that user's uploads. With one worker there is no protection between users. A disk that hangs completely can also stop identity jobs.
+
+**Reconsider** starting to write data back during an upload, for example with `sync_file_range`, if large uploads on slow disks end in an unknown outcome because the final synchronization outlasts the client's timeout.
+
+**Acceptance criteria**
+
+- Block the disk while one user fills their share of the workers. Another user can log in, list, upload and download, and a revocation still takes effect.
+- Hold back several jobs of one user. They run in order as that user's jobs finish, without new socket traffic. Cancel one, and it never runs.
+- Disconnect a user during storage jobs. The jobs count toward the share until they finish, and the share is then free again exactly once.
+- Hold one storage job for more than 60 seconds. One line is logged, and the transfer completes once the job returns.
+- Run the benchmark before and after on the same machine, with a second user for the LIST requests. Upload and download throughput stay within 10 percent. Otherwise return to the owner before changing the share or the number of workers.

@@ -32,12 +32,13 @@ struct Target {
     std::string host;
     std::string port;
     std::string token;
+    std::string list_token; // Another user, because a user's own LIST waits for their uploads.
 };
 
-Client log_in(const Target& target) {
+Client log_in(const Target& target, const std::string& token) {
     auto socket = connect_to(target.host, target.port, Clock::now() + std::chrono::seconds(10), -1);
     Client client(target.tls.connect(socket.release(), target.host), {});
-    if (const auto error = client.login(target.token)) {
+    if (const auto error = client.login(token)) {
         throw std::runtime_error("login: " + error->code);
     }
     return client;
@@ -75,7 +76,7 @@ int measure(const Target& target, std::size_t clients, std::size_t mebibytes,
             const auto name = run + std::to_string(i);
             const auto copy = work / name;
             try {
-                auto client = log_in(target);
+                auto client = log_in(target, target.token);
                 phase.arrive_and_wait();
                 if (client.upload(source, name).kind != UploadOutcome::published) {
                     failed = true;
@@ -98,7 +99,7 @@ int measure(const Target& target, std::size_t clients, std::size_t mebibytes,
     std::vector<double> latencies;
     std::jthread lister([&] {
         try {
-            auto client = log_in(target);
+            auto client = log_in(target, target.list_token);
             while (!done) {
                 const auto start = Clock::now();
                 const auto page = client.list_page();
@@ -141,13 +142,15 @@ int measure(const Target& target, std::size_t clients, std::size_t mebibytes,
 
 int main(int argc, char** argv) {
     const char* token = std::getenv("TCLI_TOKEN");
-    if (argc != 7 || token == nullptr) {
+    const char* list_token = std::getenv("TCLI_LIST_TOKEN");
+    if (argc != 7 || token == nullptr || list_token == nullptr) {
         std::fprintf(stderr,
-                     "Usage: TCLI_TOKEN=... tcli-bench CA_FILE HOST PORT CLIENTS MIB WORK_DIR\n");
+                     "Usage: TCLI_TOKEN=... TCLI_LIST_TOKEN=... tcli-bench CA_FILE HOST PORT "
+                     "CLIENTS MIB WORK_DIR\nThe tokens belong to two users.\n");
         return 2;
     }
     try {
-        const Target target{TlsClient(fs::path(argv[1])), argv[2], argv[3], token};
+        const Target target{TlsClient(fs::path(argv[1])), argv[2], argv[3], token, list_token};
         const auto clients = std::stoul(argv[4]);
         const auto mebibytes = std::stoul(argv[5]);
         if (clients == 0 || mebibytes == 0) {

@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <stdexcept>
+#include <string>
 #include <system_error>
 
 #include <fcntl.h>
@@ -18,9 +20,10 @@ namespace tcli {
 namespace {
 
 // Epoll keys. Connection IDs are greater.
-constexpr std::uint64_t worker_key = 1;
+constexpr std::uint64_t storage_key = 1;
 constexpr std::uint64_t stop_key = 2;
 constexpr std::uint64_t listener_key = 3;
+constexpr std::uint64_t identity_key = 4;
 constexpr std::uint64_t first_id = 16;
 
 constexpr int accept_turn = 64;
@@ -40,6 +43,18 @@ void add(int epoll, int fd, std::uint64_t key) {
     event.events = EPOLLIN;
     event.data.u64 = key;
     checked_fd(::epoll_ctl(epoll, EPOLL_CTL_ADD, fd, &event), "epoll_ctl");
+}
+
+// The file data that a client has to move in one window.
+std::uint64_t progress_in(const Limits& limits) {
+    if (limits.transfer_timeout.count() <= 0 || limits.min_transfer_rate == 0) {
+        throw std::invalid_argument("server limits must be positive");
+    }
+    const auto window = static_cast<std::uint64_t>(limits.transfer_timeout.count());
+    if (limits.min_transfer_rate > UINT64_MAX / window) {
+        throw std::invalid_argument("the minimum transfer rate is too high");
+    }
+    return std::max<std::uint64_t>(limits.min_transfer_rate * window / 1'000, 1);
 }
 
 } // namespace
@@ -64,19 +79,24 @@ Server::Loop::Loop(int listening_socket, TransportFactory factory, Identities& u
       stop_event(checked_fd(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC), "eventfd")),
       epoll(checked_fd(::epoll_create1(EPOLL_CLOEXEC), "epoll_create1")),
       transports(std::move(factory)), identities(users), store(files), limits(std::move(limit)),
-      log(std::move(sink)), workers(limits.workers, limits.queued_jobs, limits.completions),
+      log(std::move(sink)), min_progress(progress_in(limits)),
+      // The user database answers one lookup at a time, so a second thread would only wait.
+      identity_jobs(1, SIZE_MAX, limits),
+      storage_jobs(limits.workers, std::max<std::size_t>(limits.workers / 2, 1), limits),
       next_id(first_id), scratch(scratch_size), next_sweep(Clock::now() + limits.revocation_sweep) {
     const auto zero = std::chrono::milliseconds(0);
     if (!transports || limits.buffer_size == 0 || limits.transfers == 0 ||
         limits.transfers_per_user == 0 || limits.connections_per_address == 0 ||
         limits.connections == 0 || limits.login_timeout <= zero || limits.idle_timeout <= zero ||
-        limits.transfer_timeout <= zero || limits.revocation_sweep <= zero) {
+        limits.transfer_timeout <= zero || limits.revocation_sweep <= zero ||
+        limits.slow_job <= zero || limits.unanswered_limit <= zero) {
         throw std::invalid_argument("server limits must be positive");
     }
     const int flags = checked_fd(::fcntl(listener.get(), F_GETFL), "listening socket");
     checked_fd(::fcntl(listener.get(), F_SETFL, flags | O_NONBLOCK), "listening socket");
     add(epoll.get(), stop_event.get(), stop_key);
-    add(epoll.get(), workers.event_fd(), worker_key);
+    add(epoll.get(), storage_jobs.workers.event_fd(), storage_key);
+    add(epoll.get(), identity_jobs.workers.event_fd(), identity_key);
 }
 
 void Server::Loop::run() {
@@ -92,8 +112,10 @@ void Server::Loop::run() {
             const auto key = events[static_cast<std::size_t>(i)].data.u64;
             if (key == stop_key) {
                 begin_stop();
-            } else if (key == worker_key) {
-                finish_jobs();
+            } else if (key == storage_key) {
+                finish_jobs(storage_jobs);
+            } else if (key == identity_key) {
+                finish_jobs(identity_jobs);
             } else if (key == listener_key) {
                 accept_connections();
             } else if (auto* connection = find_connection(key)) {
@@ -112,7 +134,14 @@ void Server::Loop::run() {
         if (now >= next_sweep && !sweeping && !stopping) {
             sweep();
         }
-        retry_deferred();
+        if (unanswered_since && now >= *unanswered_since + limits.unanswered_limit && !stopping) {
+            end_unanswered_sessions();
+        }
+        if (now >= next_job_check) {
+            report_slow_jobs();
+        }
+        submit_deferred(identity_jobs);
+        submit_deferred(storage_jobs);
         update_accepting();
     }
 }
@@ -121,10 +150,13 @@ int Server::Loop::timeout() const {
     if (!runnable.empty()) {
         return 0;
     }
-    auto wake = next_expiry;
+    auto wake = operations.empty() ? next_expiry : std::min(next_expiry, next_job_check);
     if (!stopping) {
         if (!sweeping) {
             wake = std::min(wake, next_sweep);
+        }
+        if (unanswered_since) {
+            wake = std::min(wake, *unanswered_since + limits.unanswered_limit);
         }
         if (!listening && connections.size() < limits.connections) {
             wake = std::min(wake, accept_after);
@@ -230,6 +262,7 @@ void Server::Loop::expire(Clock::time_point now) {
         // The loop may have been too busy to notice bytes that arrived in time.
         drive(*find_connection(id));
         if (auto* connection = find_connection(id); connection && connection->deadline <= now) {
+            report_timeout(*connection);
             close(*connection);
         }
     }
@@ -237,6 +270,23 @@ void Server::Loop::expire(Clock::time_point now) {
     for (const auto& [id, connection] : connections) {
         next_expiry = std::min(next_expiry, connection->deadline);
     }
+}
+
+// The client only sees a lost connection, because V1 has no ERROR for this.
+void Server::Loop::report_timeout(const Connection& connection) const {
+    if (connection.wait != Wait::client) {
+        return;
+    }
+    const auto phase = connection.conversation.phase();
+    const bool upload = phase == Phase::upload_body;
+    if (!upload && phase != Phase::download_offered && phase != Phase::download_body) {
+        return; // Not a transfer.
+    }
+    const char* const reason = connection.stage == Stage::body    ? "below the minimum rate"
+                               : connection.stage == Stage::offer ? "the offer was not answered"
+                                                                  : "the reply was not read";
+    report(log, upload ? "upload timed out" : "download timed out",
+           std::to_string(connection.transferred) + " bytes moved, " + reason);
 }
 
 // Epoll reports a hangup even for a descriptor with no events, so remove it instead.
