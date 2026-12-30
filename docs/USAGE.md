@@ -70,9 +70,10 @@ tcli> quit
 - The token comes from `--token-file`, `TCLI_TOKEN` or a hidden prompt. It is sent only after the server's certificate and host name are verified. There is no option to skip that.
 - Without `--ca` the system's certificate authorities are trusted. With it, only those in the file.
 - Files are never overwritten, on either side. A download appears under its name only after its checksum matches.
+- The filesystem of a download has to support either a rename that never replaces a file or hard links. Otherwise the download fails with `destination_unsupported`, but only after the whole file has arrived. A name that the filesystem does not accept can give the same error. Common local filesystems and NFS support at least one.
 - Ctrl-C cancels the running command and closes the connection. The next command opens a new one.
 - **Unknown outcome.** If the connection fails after a whole upload was sent, the server may or may not have published it. The client says so, shows the revision ID and never retries by itself. Run `list`: the same revision ID confirms the upload. If it is missing, the server may still be finishing.
-- Killing the client with SIGKILL can leave a `.tcli-*.part` file, which is safe to delete.
+- Killing the client with SIGKILL can leave a `.tcli-*.part` file, which is safe to delete. If the client cannot remove such a file after it put a download in place, it says so. This alone does not make the download fail.
 
 ## Not included
 

@@ -397,6 +397,10 @@ private:
 
     bool download(const std::string& name, const std::filesystem::path& destination) {
         const auto outcome = client_->download(name, destination);
+        if (!outcome.leftover.empty()) {
+            std::cerr << "Cannot remove the temporary file " << printable(outcome.leftover.string())
+                      << ". It is safe to delete.\n";
+        }
         if (outcome.kind != DownloadOutcome::saved) {
             return failed(outcome.code);
         }

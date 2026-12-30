@@ -39,6 +39,8 @@ struct ClientOptions {
 //   source_changed         The upload source changed while it was sent.
 //   revision_mismatch      SUCCESS named another revision than READY.
 //   destination_exists, destination_unwritable, no_space
+//   destination_unsupported  The filesystem has no way to publish without a risk to replace,
+//                          or does not accept the name.
 //   digest_mismatch        The downloaded bytes are not the ones the server recorded.
 //   destination_unsynced   The verified file is in place but may not survive power loss.
 struct ClientError {
@@ -66,6 +68,8 @@ struct DownloadOutcome {
     } kind;
     std::optional<FileInfo> info; // What the server offered. Its filename is only informative.
     std::string code;             // Empty when saved.
+    // The temporary file, if it could not be removed after the destination was in place.
+    std::filesystem::path leftover = {};
 };
 
 // One synchronous session. Every operation blocks until it finishes, stalls for the

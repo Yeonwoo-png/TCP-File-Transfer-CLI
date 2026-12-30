@@ -137,17 +137,42 @@ public:
             return write_failure();
         }
         if (renameat2(directory_.get(), temporary_.c_str(), directory_.get(), name_.c_str(),
-                      RENAME_NOREPLACE) != 0) {
+                      RENAME_NOREPLACE) == 0) {
+            temporary_.clear();
+        } else if (errno != EINVAL) {
             return errno == EEXIST ? "destination_exists" : "destination_unwritable";
+        } else if (auto failure = publish_by_link()) { // NFS and others lack the flag.
+            return failure;
         }
-        temporary_.clear();
         if (fsync(directory_.get()) != 0) {
             return "destination_unsynced";
         }
         return std::nullopt;
     }
 
+    // The name of a temporary file that stayed although the destination is in place.
+    [[nodiscard]] const std::string& leftover() const { return leftover_; }
+
 private:
+    // A link never replaces anything either.
+    Failure publish_by_link() {
+        if (linkat(directory_.get(), temporary_.c_str(), directory_.get(), name_.c_str(), 0) != 0) {
+            if (errno == EEXIST) {
+                return "destination_exists";
+            }
+            if (errno == EPERM || errno == EOPNOTSUPP || errno == ENOSYS) {
+                return "destination_unsupported";
+            }
+            return write_failure();
+        }
+        // The destination stays even if this fails. By now its name may be somebody else's file.
+        auto temporary = std::exchange(temporary_, {});
+        if (unlinkat(directory_.get(), temporary.c_str(), 0) != 0 && errno != ENOENT) {
+            leftover_ = std::move(temporary);
+        }
+        return std::nullopt;
+    }
+
     static std::string write_failure() {
         return errno == ENOSPC || errno == EDQUOT ? "no_space" : "destination_unwritable";
     }
@@ -156,6 +181,7 @@ private:
     FileDescriptor file_;
     std::string name_;
     std::string temporary_; // Empty when there is nothing to remove.
+    std::string leftover_;
 };
 
 Client::Client(std::unique_ptr<Transport> transport, ClientOptions options)
@@ -234,10 +260,15 @@ DownloadOutcome Client::download(std::string_view filename,
     if (!failure) {
         failure = staged.publish();
     }
+    DownloadOutcome outcome{DownloadOutcome::saved, info, ""};
     if (failure) {
-        return {DownloadOutcome::failed, info, std::move(*failure)};
+        outcome.kind = DownloadOutcome::failed;
+        outcome.code = std::move(*failure);
     }
-    return {DownloadOutcome::saved, info, ""};
+    if (!staged.leftover().empty()) {
+        outcome.leftover = destination.parent_path() / staged.leftover();
+    }
+    return outcome;
 }
 
 std::variant<ListResult, ClientError> Client::list_page(std::optional<std::string> cursor) {

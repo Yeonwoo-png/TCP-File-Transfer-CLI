@@ -41,6 +41,16 @@ int synchronize(long call, int fd) {
     return static_cast<int>(syscall(call, fd));
 }
 
+// The error each call fails with, or zero while it works.
+int rename_error = 0;
+int link_error = 0;
+int unlink_error = 0;
+
+int fail_with(int error) {
+    errno = error;
+    return -1;
+}
+
 } // namespace
 
 // These replace the C library's, for a disk that cannot keep a file or a directory.
@@ -49,6 +59,23 @@ extern "C" int fsync(int fd) {
 }
 extern "C" int fdatasync(int fd) {
     return synchronize(SYS_fdatasync, fd);
+}
+
+// And these for a filesystem that lacks an operation.
+extern "C" int renameat2(int from, const char* name, int to, const char* new_name,
+                         unsigned int flags) noexcept {
+    return rename_error != 0
+               ? fail_with(rename_error)
+               : static_cast<int>(syscall(SYS_renameat2, from, name, to, new_name, flags));
+}
+extern "C" int linkat(int from, const char* name, int to, const char* new_name,
+                      int flags) noexcept {
+    return link_error != 0 ? fail_with(link_error)
+                           : static_cast<int>(syscall(SYS_linkat, from, name, to, new_name, flags));
+}
+extern "C" int unlinkat(int directory, const char* name, int flags) noexcept {
+    return unlink_error != 0 ? fail_with(unlink_error)
+                             : static_cast<int>(syscall(SYS_unlinkat, directory, name, flags));
 }
 
 namespace {
@@ -881,6 +908,101 @@ void unsynchronized_downloads_are_not_saved() {
     CHECK(kind_when(0, dir.path / "c") == DownloadOutcome::saved);
 }
 
+DownloadOutcome
+download_abc(const fs::path& destination, const std::function<void()>& before_body = [] {}) {
+    Session session([&](Peer& peer) {
+        offer(peer, {"a", 3, "r1"});
+        before_body();
+        peer.write("abc" + std::string(abc_digest));
+        (void)peer.rest();
+    });
+    return session->download("a", destination);
+}
+
+// NFS and many FUSE filesystems cannot rename without replacing.
+void downloads_need_no_exclusive_rename() {
+    rename_error = EINVAL;
+    {
+        TempDir dir;
+        CHECK(is(download_abc(dir.path / "a"), DownloadOutcome::saved, ""));
+        CHECK(contents(dir.path / "a") == "abc");
+        CHECK(dir.entries() == 1);
+    }
+    {
+        TempDir dir;
+        const auto outcome = download_abc(dir.path / "a", [&] { dir.file("a", "precious"); });
+        CHECK(is(outcome, DownloadOutcome::failed, "destination_exists"));
+        CHECK(contents(dir.path / "a") == "precious");
+        CHECK(dir.entries() == 1);
+    }
+    {
+        TempDir dir;
+        const auto target = dir.path / "nowhere";
+        const auto outcome =
+            download_abc(dir.path / "a", [&] { fs::create_symlink(target, dir.path / "a"); });
+        CHECK(is(outcome, DownloadOutcome::failed, "destination_exists"));
+        CHECK(!fs::exists(target));
+        CHECK(dir.entries() == 1);
+    }
+    {
+        TempDir dir;
+        unsyncable_type = S_IFREG;
+        CHECK(download_abc(dir.path / "a").kind == DownloadOutcome::failed);
+        CHECK(dir.entries() == 0);
+        unsyncable_type = S_IFDIR;
+        CHECK(is(download_abc(dir.path / "b"), DownloadOutcome::failed, "destination_unsynced"));
+        CHECK(contents(dir.path / "b") == "abc");
+        CHECK(dir.entries() == 1);
+        unsyncable_type = 0;
+    }
+    rename_error = 0;
+}
+
+void failed_links_leave_nothing() {
+    const auto fails = [](int error, std::string_view code) {
+        TempDir dir;
+        link_error = error;
+        CHECK(is(download_abc(dir.path / "a"), DownloadOutcome::failed, code));
+        link_error = 0;
+        CHECK(dir.entries() == 0);
+    };
+    rename_error = EINVAL;
+    fails(EPERM, "destination_unsupported");
+    fails(EOPNOTSUPP, "destination_unsupported");
+    fails(ENOSPC, "no_space");
+    fails(EIO, "destination_unwritable");
+    rename_error = EACCES;
+    TempDir dir;
+    CHECK(is(download_abc(dir.path / "a"), DownloadOutcome::failed, "destination_unwritable"));
+    CHECK(dir.entries() == 0);
+    rename_error = 0;
+}
+
+// The file is in place then, so the download counts and the caller learns what is left.
+void leftover_temporary_files_are_reported() {
+    rename_error = EINVAL;
+    TempDir dir;
+    CHECK(download_abc(dir.path / "a").leftover.empty());
+
+    unlink_error = EIO;
+    const auto saved = download_abc(dir.path / "b");
+    CHECK(is(saved, DownloadOutcome::saved, ""));
+    CHECK(contents(dir.path / "b") == "abc");
+    CHECK(saved.leftover.parent_path() == dir.path && fs::exists(saved.leftover));
+    CHECK(dir.entries() == 3);
+
+    unsyncable_type = S_IFDIR;
+    const auto unsynced = download_abc(dir.path / "c");
+    unsyncable_type = 0;
+    CHECK(is(unsynced, DownloadOutcome::failed, "destination_unsynced"));
+    CHECK(fs::exists(unsynced.leftover));
+
+    unlink_error = ENOENT; // Somebody else removed it.
+    CHECK(download_abc(dir.path / "d").leftover.empty());
+    unlink_error = 0;
+    rename_error = 0;
+}
+
 // The server's name is never part of a local path. A usable but different name means the
 // server offered another file.
 void server_filename_never_reaches_the_disk() {
@@ -934,5 +1056,8 @@ int main() {
     busy_download_can_be_cancelled();
     local_write_failure_leaves_nothing();
     unsynchronized_downloads_are_not_saved();
+    downloads_need_no_exclusive_rename();
+    failed_links_leave_nothing();
+    leftover_temporary_files_are_reported();
     server_filename_never_reaches_the_disk();
 }
