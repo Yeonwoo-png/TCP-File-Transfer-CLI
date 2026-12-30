@@ -1,8 +1,8 @@
-# TCP Transfer CLI · Architecture
+# TCP File Transfer CLI · Architecture
 
 ## Inherited design and accepted decisions
 
-Build a Linux C++20 interactive client and persistent TCP server with POSIX sockets, level-triggered epoll and a worker pool. Multiple connections may progress concurrently. Each connection processes one request at a time. No pipelining, multiplexing or resume. Use authenticated sessions for the networked release. [DECISIONS.md](DECISIONS.md) records the 18 refinements to this baseline.
+Build a Linux C++20 interactive client and persistent TCP server with POSIX sockets, level-triggered epoll and a worker pool. Multiple connections may progress concurrently. Each connection processes one request at a time. There is no pipelining, multiplexing or resume. Use authenticated sessions for the networked release. [DECISIONS.md](DECISIONS.md) records the refinements to this baseline.
 
 The first milestone is create-only upload, list and download. Use generated internal storage IDs, flat namespaces, immutable file content and SQLite as the authority for visibility. P3 starts with a private test namespace. Keep logical filenames separate from storage paths. A user-visible revision ID identifies a publication attempt. It is neither a socket identifier nor proof of authorization.
 
@@ -19,7 +19,7 @@ The first milestone is create-only upload, list and download. Use generated inte
 
 **Backpressure.** Allow at most one outstanding disk job per transfer. Overlap disk work on one buffer with socket work on the other. Pause payload reads or disk read-ahead when no space remains. Retain unsent bytes. Never give a worker and the socket layer simultaneous mutable access to one buffer. A paused payload must still allow necessary TLS progress. Two buffers of size B for N slots cap payload capacity at 2 × B × N. Other allocations require separate limits.
 
-**Dispatch.** Give one user at most half of the storage workers, and let jobs of others pass those that wait for their user's share. Every submission is accepted, because each operation has at most one unfinished job. Take back the waiting job of a client that left, unless the server has read its upload completely. Allocate room for the result with the job, so publishing cannot fail. Publish results before signaling eventfd. A stale result still requires cleanup exactly once. No resource can be reused while a worker still owns it.
+**Dispatch.** Give one user at most half of the storage workers, and let other users' jobs pass jobs that wait for their user's share. Every submission is accepted, because each operation has at most one unfinished job. Take back the waiting job of a client that left, unless the server has read its upload completely. Allocate room for the result with the job, so publishing cannot fail. Publish results before signaling eventfd. A stale result still requires cleanup exactly once. No resource can be reused while a worker still owns it.
 
 **Disconnect.** Before complete receipt, cancel safely. After all payload and digest bytes arrive, finish verification and any valid publication even without a socket. Verification must wait for outstanding writes. Keep cleanup scoped to the owning operation.
 
@@ -57,7 +57,7 @@ Assume one server process exclusively owns the store on a local Linux filesystem
 
 1. Reserve the name and prepare a unique temporary file beside the final object, in a server-controlled directory. Check known capacity constraints before READY, including the limits for one user from [decision 023](DECISIONS.md#023--limit-the-disk-space-of-one-user). Handle later write failures even if the capacity check passed.
 2. Hash the payload incrementally in stream order. Finish and check every outstanding write before final verification. If any write failed, do not publish. Compare the completed SHA-256 digest with the trailer. On a match, synchronize the file and check close errors before proceeding.
-3. Rename to a generated immutable ID without replacement on the same filesystem. Synchronize the containing directory. Treat unsupported required semantics or sync failures as publication errors.
+3. Rename to a generated immutable ID without replacement on the same filesystem. Synchronize the containing directory. If the filesystem lacks the required semantics or a sync fails, treat it as a publication error.
 4. Use a short SQLite transaction to record the namespace, unique logical name, candidate revision ID, storage ID, size and verified digest together. Enforce unique names at commit. Keep database write transactions out of the network transfer.
 5. Only after commit may the server report success. On ambiguous commit errors, reconcile against authoritative metadata before deleting objects. Do not release a name for reuse while its status is uncertain.
 
@@ -65,17 +65,17 @@ Assume one server process exclusively owns the store on a local Linux filesystem
 
 An object without a revision reference moves to `store/lost/` and is never deleted, because an interrupted publication looks the same as a commit that the database lost. It returns when its reference does. See [decision 020](DECISIONS.md#020--set-aside-objects-without-a-record).
 
-**Downloads.** Pin one immutable object and its original size and verified upload digest. Send that stored digest as the trailer. A fresh checksum of damaged stored bytes would let the client accept corrupted content. The client hashes while receiving into a temporary file beside the requested local destination. Verify before publication. Default to refusing local overwrite. Never let a server-supplied name select an arbitrary local path.
+**Downloads.** Pin one immutable object and its original size and verified upload digest. Send that stored digest as the trailer. A fresh checksum of damaged stored bytes would let the client accept corrupted content. The client hashes while receiving into a temporary file beside the requested local destination. Verify before publication. Refuse to overwrite local files by default. Never let a server-supplied name select an arbitrary local path.
 
 ## P3 · Delivery order and tooling
 
 **Approved · 17 December 2026**
 
-Use CMake, CTest, nlohmann/json, OpenSSL and SQLite with C++20. Begin with in-memory tests. Server tests run the shipped server over loopback with synthetic data and made-up users, who log in as real ones do. Keep test identities and the plaintext transport out of the deployable binary. No plaintext fallback for a real token or remote endpoint.
+Use CMake, CTest, nlohmann/json, OpenSSL and SQLite with C++20. Begin with in-memory tests. Server tests run the shipped server over loopback with synthetic data and made-up users, who log in as real ones do. Keep test identities and the plaintext transport out of the deployable binary. Provide no plaintext fallback for a real token or remote endpoint.
 
-The target release uses TLS with verified server identity and administrator-provisioned tokens. Recheck authorization before every request is admitted. Before network exposure, settle certificate trust, token verification and persistence, and resource and timeout settings. Keep the TLS state machine capable of retrying reads that need write readiness and vice versa.
+The target release uses TLS with verified server identity and administrator-provisioned tokens. Recheck authorization before every request is admitted. Before network exposure, settle certificate trust, token verification and persistence, and resource and timeout settings. The TLS state machine must be able to retry reads that need write readiness and writes that need read readiness.
 
-**Deferred commitments.** Later updates require the latest base, immutable parents and atomic comparison at commit. Further scope includes shared namespaces and multiple independently revocable tokens. For identity revocation, persist denial at initiation, reject new work across sessions and stop transfers that the server has not read completely, as [decision 022](DECISIONS.md#022--stop-active-transfers-after-a-revocation) does for users. Clarify token versus identity scope before enabling that feature. No deletion, branching, automatic retry, resume or custom cryptography in the first milestone.
+**Deferred commitments.** Later updates require the latest base, immutable parents and atomic comparison at commit. Further scope includes shared namespaces and multiple independently revocable tokens. For identity revocation, persist denial at initiation, reject new work across sessions and stop transfers that the server has not read completely, as [decision 022](DECISIONS.md#022--stop-active-transfers-after-a-revocation) does for users. Clarify token versus identity scope before enabling that feature. The first milestone has no deletion, branching, automatic retry, resume or custom cryptography.
 
 ## Targeted references
 

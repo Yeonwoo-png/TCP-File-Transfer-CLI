@@ -1,6 +1,11 @@
-# TCP Transfer CLI — decision log
+# TCP File Transfer CLI · Decision log
 
-Decisions 001–018 remain in force, except where a later decision replaces them. On 17 December 2026 the owner approved [P1](PROTOCOL.md) and [P2–P3](ARCHITECTURE.md) with two clarifications. Decision 007 takes precedence over STORE_FAILED on any digest mismatch. Under decision 003, every pending write must complete successfully before final verification and publication. On 21 December 2026 the owner approved decision 018, which changes the codec interface and the ERROR code for a field of the wrong JSON type. Frame bytes are unchanged. Decision 019 is deferred and changes nothing yet. On 29 December 2026 the owner approved decision 020, which changes recovery in P2. On the same day the owner approved decisions 021–024, which change timeouts, revocation, the space one user can take and the worker queue of decision 014. Later that day the owner approved amendments to decisions 022–024 and decision 025, which replaces decision 016 and the queue limit of decision 014. On 30 December 2026 the owner approved a clarification of the acceptance criteria of decision 021, which changes no limit and no behaviour.
+Decisions 001–018 remain in force, except where a later decision replaces them. Decision 019 is deferred and changes nothing yet. The owner approved the following:
+
+- **17 December 2026.** [P1](PROTOCOL.md) and [P2–P3](ARCHITECTURE.md), with two clarifications. Decision 007 takes precedence over STORE_FAILED on any digest mismatch. Under decision 003, every pending write must complete successfully before final verification and publication.
+- **21 December 2026.** Decision 018, which changes the codec interface and the ERROR code for a field of the wrong JSON type. Frame bytes are unchanged.
+- **29 December 2026.** Decision 020, which changes recovery in P2, and decisions 021–024, which change timeouts, revocation, the space one user can take and the worker queue of decision 014. Later that day, amendments to decisions 022–024, and decision 025, which replaces decision 016 and the queue limit of decision 014.
+- **30 December 2026.** A clarification of the acceptance criteria of decision 021, which changes no limit and no behaviour.
 
 ## 001 · Create-only uploads in the first milestone
 
@@ -330,7 +335,7 @@ Recovery now moves these objects to `store/lost/` and logs how many. If a restor
 
 **Reasoning.** Deleting is the only step that cannot be undone, and recovery cannot know that it is safe.
 
-**Tradeoff.** The administrator has to delete files from `store/lost/`, which grows by at most the uploads being published at each crash, or by everything that a database lost. An object there has no name or owner, and only its database can tell them. Leaving objects in place would be simpler, but would hide them among live files. Marking objects as acknowledged could tell the two kinds apart, but changes every publication.
+**Tradeoff.** The administrator has to delete files from `store/lost/`, which grows by at most the uploads being published at each crash, or by everything that a database lost. An object there has no name or owner, and only its database records them. Leaving objects in place would be simpler, but would hide them among live files. Marking objects as acknowledged could tell the two kinds apart, but changes every publication.
 
 **Acceptance criteria**
 
@@ -342,9 +347,9 @@ Recovery now moves these objects to `store/lost/` and logs how many. If a restor
 
 **Accepted · 29 December 2026. Clarified · 30 December 2026**
 
-The standard for this decision and the related ones: one authenticated user, whether faulty, selfish or using a leaked token, must not deny service to other users. Limits count per user across all connections and tokens. Several users acting together are out of scope.
+This decision and the related ones apply one standard. One authenticated user, whether faulty, selfish or using a leaked token, must not deny service to other users. Limits count per user across all connections and tokens. Several users acting together are out of scope.
 
-Any byte used to renew the 60-second transfer timeout, so one byte a minute could hold a transfer slot for years. Now a client must keep up a minimum rate, measured in windows.
+Previously, any byte renewed the 60-second transfer timeout, so one byte a minute could hold a transfer slot for years. Now a client must keep up a minimum rate, measured in windows.
 
 - **Window.** A window is `--transfer-timeout` long, 60 seconds by default. The minimum progress is that length times `--min-transfer-rate`, by default 65,536 bytes per second, so 3.75 MiB. Moving that much file data starts a new window. Any excess is not carried over. If less than the minimum remains, the transfer has to finish within the current window.
 - **Fixed steps.** Sending READY, sending FILE_INFO, waiting for the client's READY or CANCEL, and the body with its digest each start with one fresh window. Only the body can renew it. Control bytes never do.
@@ -352,14 +357,14 @@ Any byte used to renew the 60-second transfer timeout, so one byte a minute coul
 - **Expiry.** The server closes the connection, as decision 007 requires for a timeout. It logs one line with the direction, the bytes moved and the reason, but no user name, file name or credential. The existing limit on log lines applies.
 - **Configuration.** The server refuses to start if the rate is not positive or if rate times window overflows.
 
-**Reasoning.** A window needs one counter and one saved duration per connection, and it scales with the file size. An average since the start would let a fast beginning pay for hours of dribbling. A fixed maximum duration would end honest large files, which cannot resume. Evicting the slowest transfer could end one that is nearly complete.
+**Reasoning.** A window needs one counter and one saved duration per connection, and it scales with the file size. An average since the start would let a fast start offset hours of very slow transfer. A fixed maximum duration would end honest large files, which cannot resume. Evicting the slowest transfer could end one that is nearly complete.
 
-**Tradeoff.** A client at exactly the minimum can still hold a slot for about 45 hours with a 10 GiB file. The limit on transfers per user is what keeps slots free for others. The rate is approximate: a download counts bytes that the kernel accepted, which arrive in bursts, and a short window makes that worse. A disk that never answers still holds a slot, as decision 024 explains.
+**Tradeoff.** A client at exactly the minimum can still hold a slot for about 45 hours with a 10 GiB file. The limit on transfers per user keeps slots free for others. The rate is approximate: a download counts bytes that the kernel accepted, which arrive in bursts, and a short window makes that worse. A disk that never answers still holds a slot, as decision 024 explains.
 
 **Acceptance criteria**
 
 - Send or receive one byte at a time below the minimum. The transfer ends after one window and its slot and name become free.
-- Start fast, then dribble. The early speed earns no extra time.
+- Start fast, then drop below the minimum. The early speed earns no extra time.
 - Fill both buffers repeatedly while the disk is held. Each wait preserves the time left and the progress, and a wait longer than the window does not end the transfer.
 - Read a reply one byte at a time. It does not extend the step.
 - Measure in both directions at default settings with a deliberately slow peer. At 96 KiB/s a transfer is never cut off. At 32 KiB/s it is always cut off within three windows of client time, 180 seconds by default. *(Clarified.)* The server has to end it by then, as defined below. Record the actual cutoff in MEASUREMENTS.md. If downloads fail, try `TCP_NOTSENT_LOWAT` and return to the owner before changing the default.
@@ -410,7 +415,7 @@ The check does not wait for slow storage, because [decision 024](#024--keep-slow
 
 **Accepted · 29 December 2026. Amended · 29 December 2026**
 
-The server used to compare only the total of all promised space with the free space. One user could declare eight files of 10 GiB, send nothing and hold 80 GiB, so that others got NO_SPACE. Reconnecting renewed this without end. The standard is that of decision 021.
+The server used to compare only the total of all promised space with the free space. One user could declare eight files of 10 GiB, send nothing and hold 80 GiB, so that others got NO_SPACE. By reconnecting, that user could renew these promises indefinitely. The standard is that of decision 021.
 
 - **Share of the promises.** The promised space of one user, including the new upload, may be at most half of what is available to that user: the free space, less the 16 MiB database reserve, less the space promised to other users. The half is not configurable. The check of the total stays.
 - **Optional total.** `--space-per-user BYTES` limits what one user has in the store, with the same limit for everyone. It is off by default. It counts published files and the full declared size of each unfinished upload, including one whose commit is uncertain. Every file counts 4 KiB more than its size. Files in `store/lost/` have no owner and do not count.
@@ -475,7 +480,7 @@ Decision 014 limited the queue to 64 jobs and decision 016 limited unfinished re
 - **Cancellation.** A job that has not started can be cancelled. It then never runs, and what it owned is released by a cleanup job. A job that has started always finishes. The jobs of an upload that the server has read completely are never cancelled because its client left.
 - **Results.** Room for the result is set aside at submission, so a worker can always report it. The eventfd signals results only.
 
-**Reasoning.** The rule of one job per operation already limited memory. Limits that hand their overflow to an unlimited list add states to test, not protection. With the share inside `Workers`, it can be tested without a server.
+**Reasoning.** The rule of one job per operation already limited memory. Limits whose overflow goes to an unlimited list add states to test but no protection. With the share inside `Workers`, it can be tested without a server.
 
 **Tradeoff.** The bound now depends on the event loop keeping its rule, so a test has to watch it. Choosing a job can mean passing over every waiting job of users at their limit, at most a few hundred with the default limits.
 

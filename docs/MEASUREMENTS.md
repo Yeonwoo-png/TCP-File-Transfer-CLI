@@ -1,4 +1,4 @@
-# TCP Transfer CLI · Measurements
+# TCP File Transfer CLI · Measurements
 
 All results here are for loopback on one machine. They say nothing about the speed over a physical network, which has [not been measured](#two-machines).
 
@@ -17,7 +17,7 @@ All results here are for loopback on one machine. They say nothing about the spe
 
 Server and clients share the machine, so they compete for the same CPUs. Protocol V1 over TLS 1.3. The store is on the NVMe drive. Client files are in memory, so client disk speed plays no part. Downloads probably come from the page cache.
 
-Every client uploads one file at the same moment, then every client downloads it. All of them are one user. Upload time includes the server's synchronization to disk. Meanwhile a session of another user requests the first LIST page over and over. That user has no files, so these times say nothing about large listings.
+Every client uploads one file at the same moment, then every client downloads it. All of them are one user. Upload time includes the server's synchronization to disk. Meanwhile a session of another user repeatedly requests the first LIST page. That user has no files, so these times say nothing about large listings.
 
 Median of 25 runs, each with a new server, and the lowest and highest run in parentheses.
 
@@ -44,7 +44,7 @@ LIST latency of the other user during these transfers. Each run has its own p50,
 
 ### Compared with commit 3a68b85
 
-Commit 3a68b85 gave the [previous results](#previous-results). Its build, without the later hardening, took turns with the release candidate in the same 25 rounds.
+Commit 3a68b85 gave the [previous results](#previous-results). Its build, without the later hardening, alternated with the release candidate in the same 25 rounds.
 
 | Clients | MiB each | Upload | Download | LIST p99 ms |
 | --- | --- | --- | --- | --- |
@@ -54,7 +54,7 @@ Commit 3a68b85 gave the [previous results](#previous-results). Its build, withou
 | 16 | 1 | +0.9% | +6.9% | 3.49 → 3.46 |
 
 - **No material regression.** Permutation tests gave p > 0.1 for every throughput difference. Peak memory differs by at most 0.2 MiB.
-- **LIST p99** looked 12 to 14 percent higher with 4 and 16 large transfers (p = 0.06 each). Another 40 alternating rounds of only these two rows showed the opposite, 6 and 10 percent lower. A difference that changes direction between batches is not evidence of a change in the code, in either direction.
+- **LIST p99** looked 12 to 14 percent higher with 4 and 16 large transfers (p = 0.06 each). Another 40 alternating rounds of only these two rows showed the opposite, 6 and 10 percent lower. A difference that changes direction between batches is not evidence of a change in the code.
 - **Hardening.** In 12 of the rounds a third build, 3a68b85 with only the hardening flags added, differed from 3a68b85 by -0.9 to +2.3 percent in throughput, and by +9.6 percent for the noisy downloads of 1 MiB files. So hardening has no measurable cost here.
 
 ## Minimum transfer rate
@@ -94,15 +94,15 @@ A copy of the server that also logged each new window, each pause, the close and
 
 - **Detection** came at most 3 ms after the window ran out. Every last window lasted 60.0 seconds.
 - **Release.** The socket was closed within 0.4 ms of detection and the slot was free within 1 ms.
-- **The client** first reads what the kernel already holds, so it notices up to more than two minutes later. This holds nothing on the server except kernel memory.
+- **The client** first reads what the kernel already holds, so it can notice more than two minutes later. Until then, the server holds nothing for it except kernel memory.
 - **Why some last longer than one window.** A download counts bytes when the kernel accepts them, as decision 021 says. The kernel takes several MiB at once at the start and later in lumps, and each 3.75 MiB earns a new window. With small buffers the effect disappears. Server waits and scheduling add well under a second.
-- **Decision 021** requires that 32 KiB/s is cut off within three windows, 180 seconds. The server did so in all 55 such downloads, after at most 121 seconds. To last longer, the kernel would have to hold at least 5.6 MiB at one time and accept it at the right moments. The 182 seconds were at 60 KiB/s, for which the decision sets no limit: a first window that the initial burst completed at once, then three full ones, and the start of the log's clock.
+- **Decision 021** requires that 32 KiB/s is cut off within three windows, 180 seconds. The server did so in all 55 such downloads, after at most 121 seconds. To last longer, the kernel would have to hold at least 5.6 MiB at one time and accept it at the right moments. The 182 seconds were at 60 KiB/s, for which the decision sets no limit. They consist of a first window that the initial burst completed at once, three full windows, and the early start of the log's clock.
 
 A slow network was not measured.
 
 ## Two machines
 
-Not measured. No second machine was available. The loopback numbers cannot predict it: there is no network card, no real latency or loss, and client and server share the CPUs.
+Not measured. No second machine was available. The loopback numbers cannot predict it, because they involve no network card and no real latency or loss, and client and server share the CPUs.
 
 ## Previous results
 

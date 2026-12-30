@@ -187,7 +187,7 @@ For a download, the server sends the digest that it verified during the upload, 
 
 If the connection fails after the client sends a whole upload, the client cannot tell whether the server published it. It reports an unknown outcome with the revision ID and does not retry. The upload succeeded if a later listing shows that revision ID.
 
-These guarantees depend on the filesystem and the drive to honor synchronization requests. The tests interrupt publication at every step, but they do not include a real power loss.
+These guarantees depend on the filesystem and the drive honoring synchronization requests. The tests interrupt publication at every step, but they do not include a real power loss.
 
 ## Performance
 
@@ -229,7 +229,7 @@ ctest --test-dir build-sanitize --output-on-failure --no-tests=error --parallel 
 
 ## Known limitations
 
-- **Untested conditions.** Use between two machines, slow physical networks, and real power loss.
+- **Untested conditions.** Use between two machines, slow physical networks, and real power loss have not been tested.
 - **Missing operations.** Files cannot be deleted, replaced, or shared, and an interrupted transfer has to start again.
 - **Disk use.** One user can fill the disk with stored files unless you set `--space-per-user`.
 - **Many source addresses.** An attacker with enough addresses can use up all connections or slow the server with TLS handshakes. Restrict access to the port, for example with a firewall.

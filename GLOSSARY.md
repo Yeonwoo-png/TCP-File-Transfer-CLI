@@ -1,13 +1,13 @@
-# TCP Transfer CLI
+# TCP File Transfer CLI
 
-The language of a LAN file transfer service in which each user stores and retrieves private files.
+The terms used in this project, a LAN file transfer service in which each user stores and retrieves private files.
 
 ## Language
 
 ### Transfers
 
 **Transfer**:
-One admitted upload or download, from admission until everything it holds is given back. It can outlive its connection.
+One admitted upload or download, from admission until everything it holds is released. It can outlive its connection.
 _Avoid_: Job, stream
 
 **Slot**:
@@ -24,7 +24,7 @@ _Avoid_: Quota, credit
 
 **Server wait**:
 Time in which the client can do nothing because the server is not ready. It does not count toward a window.
-_Avoid_: Stall, which is the client's doing
+_Avoid_: Stall, which the client causes
 
 ### Work
 
