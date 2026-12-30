@@ -1,6 +1,6 @@
 # TCP Transfer CLI · Measurements
 
-**Loopback · 29 December 2026.** The build with decisions 021–024, release build, GCC 16.2.1, OpenSSL 4.1.1, SQLite 3.55.0, Linux 7.3.11. Intel Core Ultra 7 155H laptop with 22 logical CPUs, 30 GiB memory, Samsung MZAL81T0HDLB NVMe drive, ext4.
+**Loopback · 29 December 2026.** The build with decisions 021–025, release build, GCC 16.2.1, OpenSSL 4.1.1, SQLite 3.55.0, Linux 7.3.11. Intel Core Ultra 7 155H laptop with 22 logical CPUs, 30 GiB memory, Samsung MZAL81T0HDLB NVMe drive, ext4.
 
 Server and clients share the machine, so they compete for the same CPUs. Protocol V1 over TLS 1.3, default limits except that one user may have all 16 transfers: 8 workers, of which that user can occupy 4, and 64 KiB buffers. The store is on the NVMe drive. Client files are in memory, so client disk speed plays no part. Downloads probably come from the page cache.
 
@@ -8,14 +8,15 @@ Every client uploads one file at the same moment, then every client downloads it
 
 | Clients | MiB each | Upload MiB/s | Download MiB/s | LIST p50 ms | LIST p99 ms | LIST max ms | Server peak MiB |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | 1024 | 783 | 998 | 0.10 | 0.56 | 1.79 | 14.7 |
-| 4 | 256 | 1483 | 2109 | 0.28 | 0.58 | 1.46 | 15.3 |
-| 16 | 64 | 1201 | 2008 | 0.30 | 0.70 | 2.45 | 16.8 |
-| 16 | 1 | 102 | 1294 | 0.11 | 0.78 | 2.33 | 16.4 |
+| 1 | 1024 | 767 | 971 | 0.14 | 0.87 | 1.62 | 14.6 |
+| 4 | 256 | 1432 | 2091 | 0.39 | 0.89 | 3.47 | 14.7 |
+| 16 | 64 | 1236 | 2067 | 1.79 | 2.85 | 6.89 | 16.8 |
+| 16 | 1 | 109 | 1380 | 0.12 | 3.48 | 4.74 | 16.4 |
 
 - **Memory.** The idle server uses about 13.4 MiB. Peak memory rises by at most 4 MiB at the full transfer limit and does not depend on file size.
 - **Small uploads** are limited by synchronizing each file and its record, not by bandwidth.
-- **Before and after decision 024.** Three runs of the earlier build, with 4 workers in one queue, alternated with these. Median throughput now differs by -6.2 to +2.3 percent, with uploads 2.2 to 6.2 percent slower. The longest LIST wait of the other user fell from 253 ms to 2.5 ms.
+- **Before and after decision 025** and the amendments of 022–024. Three runs of commit f3e8541 alternated with these. Median uploads now differ by -3.5 to +5.6 percent and downloads by -0.6 to +33.9 percent. With 16 files of 64 MiB, the median LIST of the other user rose from 0.28 to 1.79 ms. A share is free again as soon as a job ends, so each turn of the event loop has about 14 finished jobs to handle first. Counting unhandled results toward the share again, as a trial, brought that to 0.6 ms but made downloads about 12 percent slower.
+- **Before and after decision 024.** Three runs of the build before it, with 4 workers in one queue, alternated with commit f3e8541. Median throughput differed by -6.2 to +2.3 percent, with uploads 2.2 to 6.2 percent slower. The longest LIST wait of the other user fell from 253 ms to 2.5 ms.
 
 ## Minimum transfer rate
 
