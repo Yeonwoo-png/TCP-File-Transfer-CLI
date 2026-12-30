@@ -238,7 +238,7 @@ void Server::Loop::begin_stop() {
     }
     for (const auto id : ids) {
         if (auto* connection = find_connection(id)) {
-            drive(*connection); // Takes what already arrived, then closes unless a result is due.
+            retire(*connection);
         }
     }
 }
@@ -302,6 +302,11 @@ void Server::Loop::watch(Connection& connection, std::uint32_t events) {
 void Server::Loop::close(Connection& connection) {
     if (connection.watched != 0) {
         ::epoll_ctl(epoll.get(), EPOLL_CTL_DEL, connection.transport->fd(), nullptr);
+    }
+    const auto phase = connection.conversation.phase();
+    if (phase == Phase::upload_body || phase == Phase::download_offered ||
+        phase == Phase::download_body) {
+        ++cut_transfers;
     }
     auto* const operation = operation_of(connection);
     if (const auto place = connections_from.find(connection.address); --place->second == 0) {

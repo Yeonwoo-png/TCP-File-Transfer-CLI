@@ -1061,6 +1061,77 @@ void a_revocation_spares_an_upload_that_arrived() {
     CHECK(peer.ended());
 }
 
+// Its session does not wait for the next check.
+void a_spared_session_closes_after_its_answer() {
+    Gate publishing;
+    publishing.close();
+    auto options = with_fast_checks();
+    options.limits.revocation_sweep = 2s;
+    options.hooks.after_step = [&](PublishStep step) {
+        if (step == PublishStep::file_synced) {
+            publishing.pass();
+        }
+    };
+    Loopback server(std::move(options));
+    Raw peer(server, "alice"), idle(server, "alice");
+    const auto revision = peer.start_upload("a", 3);
+    peer.write("abc" + digest_of("abc"));
+    publishing.await_arrivals(1);
+    server.identities.revoke("alice");
+    CHECK(idle.ended()); // The check is over, and the next one is two seconds away.
+    const auto start = std::chrono::steady_clock::now();
+    publishing.open();
+    CHECK(peer.expect() == Message{Success{revision}});
+    CHECK(peer.ended());
+    CHECK(std::chrono::steady_clock::now() - start < 1s);
+}
+
+// A request that waits for storage ends without a reply, whatever ends the session.
+enum class Ending { revocation, unanswered, stop };
+
+void a_waiting_request_is_not_answered(Ending ending) {
+    Gate publishing;
+    publishing.close();
+    auto options = with_fast_checks();
+    options.limits.workers = 1;
+    options.limits.unanswered_limit = 300ms;
+    options.hooks.after_step = [&](PublishStep step) {
+        if (step == PublishStep::file_synced) {
+            publishing.pass();
+        }
+    };
+    Loopback server(std::move(options));
+    Raw peer(server, "bob");
+    const auto revision = peer.start_upload("a", 3);
+    std::vector<std::unique_ptr<Raw>> waiting;
+    for (int i = 0; i < 3; ++i) {
+        waiting.push_back(std::make_unique<Raw>(server, "alice"));
+    }
+    peer.write("abc" + digest_of("abc"));
+    publishing.await_arrivals(1); // The only storage worker.
+    waiting[0]->write(frame(List{}));
+    waiting[1]->write(frame(Upload{"b", 3}));
+    waiting[2]->write(frame(Download{"a"}));
+    CHECK(waiting[0]->silent());
+    switch (ending) {
+    case Ending::revocation:
+        server.identities.revoke("alice");
+        break;
+    case Ending::unanswered:
+        server.identities.break_down(true);
+        break;
+    case Ending::stop:
+        server.server().stop();
+        break;
+    }
+    for (auto& session : waiting) {
+        CHECK(session->ended());
+    }
+    publishing.open();
+    CHECK(peer.expect() == Message{Success{revision}});
+    server.await_idle();
+}
+
 // Nobody is told FORBIDDEN, and what runs goes on until an answer comes.
 void a_short_database_failure_ends_nothing() {
     Loopback server(with_fast_checks());
@@ -1158,9 +1229,16 @@ void a_check_stops_at_the_first_failure() {
     CHECK(answers >= 1 && answers <= 5); // One for each check.
 }
 
+// Whatever a check had to log about sessions that already ended is logged after this.
+void flush_log(Loopback& server) {
+    const Raw session(server, "carol"); // Only an open session is checked.
+    const int seen = server.identities.checks("carol");
+    server.await([&](const ServerStats&) { return server.identities.checks("carol") > seen + 1; });
+}
+
 // The end of an upload arrives after the loop last looked, and before it handles the check
 // that found the user revoked.
-void an_upload_that_arrived_unnoticed_is_spared() {
+void an_upload_that_arrived_unnoticed_is_spared(bool leaves) {
     static Gate loop; // Closed only while the loop is meant to stop in a read.
     class Stopping final : public test::PlainTransport {
     public:
@@ -1173,7 +1251,8 @@ void an_upload_that_arrived_unnoticed_is_spared() {
             return result;
         }
     };
-    auto options = with_fast_checks();
+    LogLines lines;
+    auto options = with_fast_checks(lines.sink());
     options.transports = [](int socket) { return std::make_unique<Stopping>(socket); };
     Loopback server(std::move(options));
     Raw peer(server, "alice"), other(server, "bob");
@@ -1190,10 +1269,54 @@ void an_upload_that_arrived_unnoticed_is_spared() {
     server.await([&](const ServerStats&) { return server.identities.checks("bob") > seen; });
     std::this_thread::sleep_for(50ms); // Its result is published before the bytes arrive.
     peer.write("bc" + digest_of("abc"));
+    if (leaves) {
+        peer.close();
+    }
     std::this_thread::sleep_for(50ms);
     loop.open();
+    if (!leaves) {
+        CHECK(peer.expect() == Message{Success{revision}});
+        CHECK(peer.ended());
+    }
+    server.await([](const ServerStats& now) { return now.connections == 0 && now.transfers == 0; });
+    const auto page = server.store().list("alice", List{});
+    CHECK((std::get<ListResult>(page).entries == std::vector{FileInfo{"a", 3, revision}}));
+    flush_log(server);
+    CHECK(lines.take().empty()); // No transfer was stopped.
+}
+
+// Only the digest is unsent when the user is found revoked, and now the socket takes it.
+void a_download_that_completes_is_not_reported() {
+    class Holding final : public test::PlainTransport {
+    public:
+        using PlainTransport::PlainTransport;
+        IoResult write(std::span<const std::byte> bytes) override {
+            if (bytes.size() == Digest{}.size() && !std::exchange(held_, true)) {
+                return {IoStatus::want_read, 0}; // Nothing arrives, so only the check goes on.
+            }
+            return PlainTransport::write(bytes);
+        }
+
+    private:
+        bool held_ = false;
+    };
+    LogLines lines;
+    auto options = with_fast_checks(lines.sink());
+    options.transports = [](int socket) { return std::make_unique<Holding>(socket); };
+    Loopback server(std::move(options));
+    Raw peer(server, "alice"), other(server, "bob");
+    const auto revision = peer.start_upload("a", 3);
+    peer.write("abc" + digest_of("abc"));
     CHECK(peer.expect() == Message{Success{revision}});
+    CHECK(std::holds_alternative<FileInfo>(peer.ask(Download{"a"})));
+    peer.write(frame(Ready{}));
+    CHECK(peer.take(3) == "abc");
+    CHECK(peer.silent());
+    server.identities.revoke("alice");
+    CHECK(peer.take(32) == digest_of("abc"));
     CHECK(peer.ended());
+    flush_log(server);
+    CHECK(lines.take().empty());
 }
 
 // Storage failures
@@ -1453,6 +1576,24 @@ void a_reply_has_one_window() {
     CHECK(received > 2 && received < frame(ListResult{}).size());
     CHECK(took > 250ms && took < 600ms);
     CHECK(lines.take().empty()); // Not a transfer.
+}
+
+// A reply that is on its way arrives whole. Then the session ends.
+void an_ending_session_finishes_its_reply(bool stop) {
+    auto options = with_fast_checks();
+    options.transports = [](int socket) { return std::make_unique<TricklingTransport>(socket); };
+    Loopback server(std::move(options));
+    Raw peer(server, "alice");
+    peer.write(frame(List{}));
+    const auto reply = frame(ListResult{});
+    CHECK(peer.take(1) == reply.substr(0, 1));
+    if (stop) {
+        server.server().stop();
+    } else {
+        server.identities.revoke("alice");
+    }
+    CHECK(peer.take(reply.size() - 1) == reply.substr(1));
+    CHECK(peer.ended());
 }
 
 void an_unanswered_offer_is_reported() {
@@ -1788,12 +1929,18 @@ int main() {
     a_revocation_ends_sessions_and_transfers(false);
     a_revocation_ends_sessions_and_transfers(true);
     a_revocation_spares_an_upload_that_arrived();
+    a_spared_session_closes_after_its_answer();
+    a_waiting_request_is_not_answered(Ending::revocation);
+    a_waiting_request_is_not_answered(Ending::unanswered);
+    a_waiting_request_is_not_answered(Ending::stop);
     a_short_database_failure_ends_nothing();
     a_lasting_database_failure_ends_everything(false);
     a_lasting_database_failure_ends_everything(true);
     a_spared_session_gets_no_second_period();
     a_check_stops_at_the_first_failure();
-    an_upload_that_arrived_unnoticed_is_spared();
+    an_upload_that_arrived_unnoticed_is_spared(false);
+    an_upload_that_arrived_unnoticed_is_spared(true);
+    a_download_that_completes_is_not_reported();
 
     a_definitive_publication_failure_is_answered();
     an_uncertain_commit_closes();
@@ -1804,6 +1951,8 @@ int main() {
     enough_progress_renews_the_window();
     a_dribbled_download_times_out();
     a_reply_has_one_window();
+    an_ending_session_finishes_its_reply(false);
+    an_ending_session_finishes_its_reply(true);
     an_unanswered_offer_is_reported();
     a_server_wait_pauses_the_window();
 

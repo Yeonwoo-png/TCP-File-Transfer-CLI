@@ -148,8 +148,8 @@ struct Server::Loop {
         std::size_t sent = 0;
         bool handshaken = false;
         bool logged_in = false;
-        bool last_reply = false; // Close once the output is written.
-        bool broken = false;     // Close now.
+        bool retiring = false; // Close as soon as the client is owed nothing.
+        bool broken = false;   // Close now.
         std::uint32_t watched = 0;
         Wait wait = Wait::login;
         Stage stage = Stage::none;
@@ -177,6 +177,8 @@ struct Server::Loop {
 
     // server_session.cpp. drive may close the connection, so do not use it afterwards.
     void drive(Connection& connection);
+    void retire(Connection& connection); // May close it, too.
+    [[nodiscard]] static bool is_owed_an_answer(const Connection& connection);
     // Epoll events to wait for, possibly none, or empty after progress.
     using WaitEvents = std::optional<std::uint32_t>;
     WaitEvents step(Connection& connection);
@@ -213,7 +215,6 @@ struct Server::Loop {
     void admit(Connection& connection, Upload request);
     void admit(Connection& connection, Download request);
     void sweep();
-    [[nodiscard]] static bool can_be_ended(const Connection& connection);
     struct Ended {
         std::size_t sessions = 0;
         std::size_t transfers = 0; // Of those sessions.
@@ -276,6 +277,7 @@ struct Server::Loop {
     Clock::time_point next_sweep;
     // When the first check began that had no complete answer yet, or never returned.
     std::optional<Clock::time_point> unanswered_since;
+    std::size_t cut_transfers = 0; // Connections closed in the middle of a transfer, ever.
     Clock::time_point next_job_check{};
     Clock::time_point next_expiry = Clock::time_point::max(); // No deadline is earlier.
 };

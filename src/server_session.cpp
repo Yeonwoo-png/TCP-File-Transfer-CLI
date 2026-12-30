@@ -30,17 +30,25 @@ void Server::Loop::drive(Connection& connection) {
             break;
         }
     }
-    if (stopping) {
-        const auto phase = connection.conversation.phase();
-        const bool result_due = phase == Phase::awaiting_upload_result;
-        const bool reply_unsent = phase == Phase::idle && !connection.output.empty();
-        connection.broken = connection.broken || !(result_due || reply_unsent);
-    }
-    if (connection.broken) {
+    if (connection.broken || (connection.retiring && !is_owed_an_answer(connection))) {
         close(connection);
         return;
     }
     set_deadline(connection);
+}
+
+// Ends the connection for a reason of the server's own. What already arrived still counts.
+void Server::Loop::retire(Connection& connection) {
+    connection.retiring = true;
+    drive(connection);
+}
+
+// Whether an upload that was read completely awaits its result, or the last reply of an
+// exchange is on its way. Only these keep a retiring connection open.
+bool Server::Loop::is_owed_an_answer(const Connection& connection) {
+    const auto phase = connection.conversation.phase();
+    const bool answered = phase == Phase::idle || phase == Phase::closed;
+    return phase == Phase::awaiting_upload_result || (answered && !connection.output.empty());
 }
 
 // Try one transport call. Empty after progress. Otherwise the events to wait for, which
@@ -113,7 +121,7 @@ Server::Loop::WaitEvents Server::Loop::write_output(Connection& connection) {
     if (connection.sent == connection.output.size()) {
         connection.output.clear();
         connection.sent = 0;
-        connection.broken = connection.broken || connection.last_reply;
+        connection.broken = connection.broken || connection.retiring;
     }
     return std::nullopt;
 }
@@ -138,7 +146,7 @@ Server::Loop::WaitEvents Server::Loop::read_frame(Connection& connection) {
     } else if (message) {
         handle(connection, *message);
     } else if (conversation.phase() == Phase::rejecting_auth) {
-        connection.last_reply = true;
+        connection.retiring = true;
         reply(connection, ErrorReply{std::string(wire_code(rejected->error))});
     } else {
         refuse(connection, wire_code(rejected->error));
@@ -260,7 +268,7 @@ void Server::Loop::reply(Connection& connection, const Message& message) {
 }
 
 void Server::Loop::forbid(Connection& connection) {
-    connection.last_reply = true;
+    connection.retiring = true;
     reply(connection, ErrorReply{"FORBIDDEN"});
 }
 

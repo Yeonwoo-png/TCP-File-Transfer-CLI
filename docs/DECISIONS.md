@@ -360,7 +360,7 @@ Any byte used to renew the 60-second transfer timeout, so one byte a minute coul
 
 ## 022 · Stop active transfers after a revocation
 
-**Accepted · 29 December 2026**
+**Accepted · 29 December 2026. Amended · 29 December 2026**
 
 Revoking a user or replacing a token used to let admitted transfers finish. With a leaked token, a download could go on for hours. The regular check of idle sessions now covers active transfers too and stops those whose identity is revoked. It runs about every 5 seconds.
 
@@ -368,7 +368,9 @@ Revoking a user or replacing a token used to let admitted transfers finish. With
 - **New work.** On Unknown, a login or request is refused by closing the connection without a reply. FORBIDDEN is only for a definite denial.
 - **Existing sessions.** While checks give no complete answer, idle sessions and active transfers continue for up to 60 seconds, counted from the start of the first such check. If no check has completed by then, the server closes them. This covers a check that returns Unknown and one that never returns. Only a check that completes with definite answers ends the period. The 60 seconds are not configurable.
 - **One check at a time.** A check ends at its first Unknown, because the fault concerns the database and not one user. Sessions already found to be revoked are still stopped.
-- **Uploads that arrived completely.** Once the last digest byte has arrived, the upload is verified and published as decision 003 requires. The connection stays open to send the result, then closes. Every other transfer stops, including a download that lacks only its digest.
+- **One rule for ending connections.** *(Amended.)* A server stop, a revocation and the 60-second limit end connections in the same way. The server first reads what is already there. It then keeps a connection only while a completely read upload awaits its result, or while the last reply of an exchange is being sent, and closes it right after. It closes every other one at once, including a download that lacks only its digest.
+- **What counts as complete.** *(Amended.)* An upload is complete once the server has read its last digest byte, not when that byte reaches the machine. It is then verified and published as decision 003 requires. If the disk is slow, the end of an upload can still wait in the network. TLS hides how much that is, and reading on would let a revoked client keep sending.
+- **Waiting requests.** *(Amended.)* A request that still waits for storage is closed without a reply. At the 60-second limit, logins in progress are left alone.
 - **Log.** Each check that stops transfers writes one line with their number and no names.
 
 **Reasoning.** A revocation should contain a leaked token without a second command that the administrator has to remember. Stopping everything at the first Unknown would let a brief database fault end every transfer. Waiting without a limit would let a lasting fault cancel the revocation.
@@ -382,6 +384,8 @@ The check does not wait for slow storage, because [decision 024](#024--keep-slow
 - Revoke a user during an upload and a download, and replace a token likewise. Both end at the next check, and their slots, names and promised space become free. Other users' transfers and sessions with the new token continue.
 - Revoke after the last digest byte but before publication. The client receives SUCCESS, then the connection closes.
 - Make the user database unreadable. Logins and requests close without FORBIDDEN, and transfers continue. Restore it within 60 seconds and they finish. Leave it and they end. A check that never returns ends them after the same time.
+- Revoke a user whose LIST waits for storage. The connection closes without a reply, and the LIST never runs if it had not started.
+- Revoke during the publication of a completely read upload. SUCCESS arrives, and the connection closes without waiting for the next check.
 - With many sessions and a locked database, one check waits for at most one lookup.
 
 ## 023 · Limit the disk space of one user

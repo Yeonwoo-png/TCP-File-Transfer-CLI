@@ -75,7 +75,7 @@ Use CMake, CTest, nlohmann/json, OpenSSL and SQLite with C++20. Begin with in-me
 
 The target release uses TLS with verified server identity and administrator-provisioned tokens. Recheck authorization at request admission. Before network exposure, settle certificate trust, token verification and persistence, and resource and timeout settings. Keep the TLS state machine capable of retrying reads that need write readiness and vice versa.
 
-**Deferred commitments.** Later updates require the latest base, immutable parents and atomic comparison at commit. Further scope includes shared namespaces and multiple independently revocable tokens. For identity revocation, persist denial at initiation, reject new work across sessions and stop transfers that have not arrived completely, as [decision 022](DECISIONS.md#022--stop-active-transfers-after-a-revocation) does for users. Clarify token versus identity scope before enabling that feature. No deletion, branching, automatic retry, resume or custom cryptography in the first milestone.
+**Deferred commitments.** Later updates require the latest base, immutable parents and atomic comparison at commit. Further scope includes shared namespaces and multiple independently revocable tokens. For identity revocation, persist denial at initiation, reject new work across sessions and stop transfers that the server has not read completely, as [decision 022](DECISIONS.md#022--stop-active-transfers-after-a-revocation) does for users. Clarify token versus identity scope before enabling that feature. No deletion, branching, automatic retry, resume or custom cryptography in the first milestone.
 
 ## Targeted references
 

@@ -332,40 +332,22 @@ void Server::Loop::on_sweep_done(Operation& operation, Completion& done) {
     }
 }
 
-// Whether the session is idle or in a transfer that has not arrived completely. Any other gets
-// its answer first: a request has its own check, and an upload that arrived is published.
-bool Server::Loop::can_be_ended(const Connection& connection) {
-    switch (connection.conversation.phase()) {
-    case Phase::idle:
-        return connection.logged_in && connection.output.empty();
-    case Phase::upload_body:
-    case Phase::download_offered:
-    case Phase::download_body:
-        return true;
-    default:
-        return false;
-    }
-}
-
-// Closes the sessions of these identities, or all.
+// Ends the sessions of these identities, or all.
 Server::Loop::Ended Server::Loop::end_sessions(const std::vector<Identity>* revoked) {
     std::vector<std::uint64_t> ids;
     for (const auto& [id, connection] : connections) {
-        if (can_be_ended(*connection) &&
+        if (connection->logged_in &&
             (!revoked || std::ranges::find(*revoked, connection->identity) != revoked->end())) {
             ids.push_back(id);
         }
     }
     Ended ended;
+    const auto cut_before = cut_transfers;
     for (const auto id : ids) {
-        // The rest of an upload may have arrived unnoticed.
-        drive(*find_connection(id));
-        if (auto* connection = find_connection(id); connection && can_be_ended(*connection)) {
-            ++ended.sessions;
-            ended.transfers += connection->conversation.phase() == Phase::idle ? 0u : 1u;
-            close(*connection);
-        }
+        retire(*find_connection(id)); // Can still complete a transfer.
+        ended.sessions += find_connection(id) ? 0u : 1u;
     }
+    ended.transfers = cut_transfers - cut_before;
     return ended;
 }
 
@@ -373,13 +355,7 @@ Server::Loop::Ended Server::Loop::end_sessions(const std::vector<Identity>* revo
 void Server::Loop::end_unanswered_sessions() {
     // The next check starts a new period, for sessions that begin after it.
     unanswered_since.reset();
-    const auto ended = end_sessions(nullptr);
-    for (const auto& [id, connection] : connections) {
-        if (connection->logged_in) {
-            connection->last_reply = true; // It still gets the answer that is on its way.
-        }
-    }
-    if (ended.sessions > 0) {
+    if (const auto ended = end_sessions(nullptr); ended.sessions > 0) {
         report(log, "revocation",
                "users could not be checked, closed sessions: " + std::to_string(ended.sessions) +
                    ", stopped transfers: " + std::to_string(ended.transfers));
