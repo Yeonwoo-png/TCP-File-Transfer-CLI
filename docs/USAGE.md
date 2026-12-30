@@ -56,6 +56,7 @@ tcli> quit
   - The user would exceed `--space-per-user`, which is off by default. It counts files and whole unfinished uploads, with 4096 bytes more for each than `list` shows. Lowering it deletes nothing. An upload whose outcome the server itself could not determine after a database failure can count twice until the next upload by anyone begins.
 - **Without `--space-per-user` one user can fill the disk** with real files, and there is no command to delete them.
 - Ctrl-C or SIGTERM stops accepting, drops incomplete transfers and finishes uploads that arrived completely. A second signal ends the process at once, which is safe for stored files.
+- **A stop can take a while.** A client that does not read its last reply can delay it by up to `--transfer-timeout`, 60 seconds by default. A disk that does not answer delays it until it does. Send a second signal if you cannot wait.
 
 ### Backup and recovery
 
