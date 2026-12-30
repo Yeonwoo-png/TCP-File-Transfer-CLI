@@ -78,32 +78,39 @@ public:
     void hold(std::string start) {
         const std::lock_guard lock(mutex_);
         start_ = std::move(start);
+        error_ = 0;
         gate_.close();
     }
     void await(int count = 1) { gate_.await_arrivals(count); }
-    void release() {
+    // With an error, a held write fails instead of reaching the disk.
+    void release(int error = 0) {
         {
             const std::lock_guard lock(mutex_);
             start_.reset();
+            error_ = error;
         }
         gate_.open();
     }
-    // Nobody else may touch the buffer while the job that owns it is held.
-    void pass(std::string_view bytes) {
+    // Nobody else may touch the buffer while the job that owns it is held. Returns the error to
+    // fail with, or 0.
+    int pass(std::string_view bytes) {
         {
             const std::lock_guard lock(mutex_);
             if (!start_ || !bytes.starts_with(*start_)) {
-                return;
+                return 0;
             }
         }
         const auto before = digest_of(bytes);
         gate_.pass();
         CHECK(digest_of(bytes) == before);
+        const std::lock_guard lock(mutex_);
+        return error_;
     }
 
 private:
     std::mutex mutex_;
     std::optional<std::string> start_;
+    int error_ = 0;
     Gate gate_;
 };
 
@@ -307,7 +314,10 @@ ssize_t wrapped_read(int fd, void* buffer, std::size_t size) {
 }
 
 ssize_t wrapped_write(int fd, const void* buffer, std::size_t size) {
-    disk_writes.pass({static_cast<const char*>(buffer), size});
+    if (const int error = disk_writes.pass({static_cast<const char*>(buffer), size})) {
+        errno = error;
+        return -1;
+    }
     return real_write(fd, buffer, size);
 }
 
@@ -609,6 +619,53 @@ void a_stalled_write_stops_at_two_buffers() {
     disk_writes.release();
     CHECK(peer.expect() == Message{Success{revision}});
     peer.expect_file("a", bytes);
+    expect_nothing_left(server);
+}
+
+// The client stays and has more to send. With `sent` of one buffer nothing is left in the socket,
+// so only the failed job itself can make the loop close the connection. With more, the other
+// buffer is full as well and the rest is still unread.
+void a_failed_write_closes_the_connection(std::size_t sent) {
+    std::mutex mutex;
+    std::vector<std::string> lines;
+    const Log log = [&](std::string_view line) {
+        const std::lock_guard lock(mutex);
+        lines.emplace_back(line);
+    };
+    Rig rig(Setup{small_limits(), {.after_step = {}, .log = log}, log});
+    auto& server = rig.server;
+    Raw bystander(server, "bob");
+    Raw peer(server, "alice");
+    const auto& traffic = rig.wire.last();
+    const auto bytes = pattern(5'000, 3);
+    (void)peer.start_upload("a", bytes.size());
+    const auto operation = dispatch.latest();
+    const std::uint64_t before = traffic.in;
+
+    disk_writes.hold(bytes.substr(0, 1000));
+    peer.write(bytes.substr(0, sent));
+    disk_writes.await();
+    rig.await_in(traffic, before + std::min<std::size_t>(sent, 2000));
+    disk_writes.release(ENOSPC);
+
+    // Without an ERROR, which would be taken for part of the exchange.
+    CHECK(peer.ended());
+    server.await([](const ServerStats& now) { return now.connections == 1; });
+    expect_nothing_left(server);
+    // The check, the admission, the failed write and one release.
+    CHECK(dispatch.submitted(operation) == 4);
+    flush(bystander);
+    {
+        const std::lock_guard lock(mutex);
+        CHECK(lines == std::vector{"write an upload: No space left on device"s});
+    }
+
+    // The name is free again, and nothing of the first attempt is left in it.
+    Raw again(server, "alice");
+    again.expect_listed({});
+    const auto revision = again.upload("a", bytes);
+    again.expect_listed({{"a", bytes.size(), revision}});
+    again.expect_file("a", bytes);
     expect_nothing_left(server);
 }
 
@@ -1498,6 +1555,9 @@ void everything_at_once() {
 
 int main() {
     a_stalled_write_stops_at_two_buffers();
+    for (const std::size_t sent : {1'000u, 2'500u}) {
+        a_failed_write_closes_the_connection(sent);
+    }
     for (const std::size_t size : {3'000'000u, 3'000'017u, 2'999'999u}) {
         a_stalled_receiver_stops_at_two_buffers(size);
     }
