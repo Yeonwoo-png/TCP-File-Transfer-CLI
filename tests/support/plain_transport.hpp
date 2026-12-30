@@ -24,7 +24,6 @@ public:
     [[nodiscard]] IoStatus handshake() override { return IoStatus::ok; }
     [[nodiscard]] IoResult read(std::span<std::byte> buffer) override;
     [[nodiscard]] IoResult write(std::span<const std::byte> bytes) override;
-    [[nodiscard]] bool pending() const override { return false; }
 
 private:
     int socket_;

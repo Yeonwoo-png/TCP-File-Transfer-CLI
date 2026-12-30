@@ -555,21 +555,19 @@ bool readable(int descriptor) {
     return poll(&wait, 1, 0) == 1;
 }
 
-void pending_reveals_decrypted_input() {
+void decrypted_input_is_read_without_polling() {
     auto ends = established();
-    CHECK(!ends.client->pending());
     CHECK(ends.server->write(bytes_of("0123456789")).bytes == 10);
     std::string received;
     CHECK(read_into(*ends.client, received, 4) == IoStatus::ok);
-    CHECK(!readable(ends.client->fd()) && ends.client->pending());
+    CHECK(!readable(ends.client->fd()));
     CHECK(read_into(*ends.client, received, 6) == IoStatus::ok);
-    CHECK(received == "0123456789" && !ends.client->pending());
+    CHECK(received == "0123456789");
 
-    // Part of a record is not input yet. Calling it pending would make a server spin.
+    // Part of a record is not input yet.
     const Shaped shaped({.limited = ends.server->fd(), .budget = 20});
     CHECK(ends.server->write(bytes_of("0123456789")).status == IoStatus::want_write);
     CHECK(read_into(*ends.client, received) == IoStatus::want_read);
-    CHECK(!ends.client->pending());
 }
 
 void stale_errors_do_not_leak_in() {
@@ -910,7 +908,7 @@ int main(int argc, char** argv) {
         TEST(peers_without_tls_are_refused),
         TEST(only_a_farewell_ends_the_stream_cleanly),
         TEST(a_vanished_peer_raises_no_signal),
-        TEST(pending_reveals_decrypted_input),
+        TEST(decrypted_input_is_read_without_polling),
         TEST(stale_errors_do_not_leak_in),
         TEST(an_unfinished_write_never_arrives),
         TEST(a_stalled_write_resumes_from_any_buffer),

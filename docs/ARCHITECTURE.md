@@ -47,7 +47,7 @@ A `Conversation` records where one connection stands. Client and server run the 
 | download_body | Last digest byte from the server | idle |
 | awaiting_list_result | Server LIST_RESULT or ERROR | idle |
 
-Every other frame, including any frame during a body, breaks V1. A rejected frame is recoverable only as a new request at idle. Closing is the only way to cancel a pending upload or a body in progress, so `send` refuses CANCEL while an upload waits for READY. A conversation starts unauthenticated. A loopback harness that injects an identity uses `Conversation::authenticated`, which starts at idle. The client and the server connect this table to their sockets. The server passes its configured file maximum to `Decoder`.
+Every other frame, including any frame during a body, breaks V1. A rejected frame is recoverable only as a new request at idle. Closing is the only way to cancel a pending upload or a body in progress, so `send` refuses CANCEL while an upload waits for READY. A conversation starts unauthenticated. Only tests of the client and of this table use `Conversation::authenticated`, which starts at idle. The server always requires AUTH. The client and the server connect this table to their sockets. The server passes its configured file maximum to `Decoder`.
 
 ## P2 · Storage contract
 
@@ -71,7 +71,7 @@ An object without a revision reference moves to `store/lost/` and is never delet
 
 **Approved · 17 December 2026**
 
-Use CMake, CTest, nlohmann/json, OpenSSL and SQLite with C++20. Begin with in-memory tests. Use a loopback-only harness with synthetic data and a fixed test identity for the first integration pass. Keep test authentication isolated from the deployable binary. No plaintext fallback for a real token or remote endpoint.
+Use CMake, CTest, nlohmann/json, OpenSSL and SQLite with C++20. Begin with in-memory tests. Server tests run the shipped server over loopback with synthetic data and made-up users, who log in as real ones do. Keep test identities and the plaintext transport out of the deployable binary. No plaintext fallback for a real token or remote endpoint.
 
 The target release uses TLS with verified server identity and administrator-provisioned tokens. Recheck authorization at request admission. Before network exposure, settle certificate trust, token verification and persistence, and resource and timeout settings. Keep the TLS state machine capable of retrying reads that need write readiness and vice versa.
 

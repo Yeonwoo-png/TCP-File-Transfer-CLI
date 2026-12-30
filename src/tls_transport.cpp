@@ -104,7 +104,7 @@ SSL_CTX* make_context(const SSL_METHOD* method) {
                 SSL_CTX_set_max_early_data(context.get(), 0) == 1,
             "cannot set up TLS");
     SSL_CTX_set_session_cache_mode(context.get(), SSL_SESS_CACHE_OFF);
-    // Reading ahead could hide whole records from both epoll and pending().
+    // Reading ahead would hide whole records from epoll.
     SSL_CTX_set_read_ahead(context.get(), 0);
 
     // Transport::write promises that the peer cannot have received the last byte offered
@@ -204,10 +204,6 @@ IoResult TlsTransport::write(std::span<const std::byte> bytes) {
     const auto status = status_of(SSL_write_ex(ssl_.get(), bytes.data(), offered, &count));
     write_unfinished_ = status != IoStatus::ok;
     return {status, status == IoStatus::ok ? count : 0};
-}
-
-bool TlsTransport::pending() const {
-    return SSL_pending(ssl_.get()) > 0;
 }
 
 IoStatus TlsTransport::status_of(int result) {

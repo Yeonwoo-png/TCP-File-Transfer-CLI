@@ -23,8 +23,8 @@ void Server::Loop::drive(Connection& connection) {
             runnable.insert(connection.id);
             break;
         }
-        // This runs until the transport itself reports no more input, so nothing that
-        // Transport::pending would report is left behind, except when the turn ends.
+        // This runs until the transport itself reports no more input, because epoll cannot see
+        // what the transport has already decrypted.
         if (const auto events = step(connection)) {
             watch(connection, *events);
             break;

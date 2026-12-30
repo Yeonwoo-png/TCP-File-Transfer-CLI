@@ -281,18 +281,6 @@ void refused_logins_close_the_session() {
     CHECK(eager.ended());
 }
 
-// Decision 018 lets a harness inject an identity. Only test support is built with it.
-void a_fixed_user_needs_no_login() {
-    Limits limits;
-    limits.fixed_user = "alice";
-    Loopback server(with(limits));
-    ClientOptions options;
-    options.authenticated = true;
-    auto client = server.client(options);
-    CHECK(lists_nothing(client));
-    CHECK(server.identities.checks("alice") == 1);
-}
-
 void an_invalid_limit_is_refused() {
     test::TempDirectory root;
     Store store(root.path() / "store");
@@ -1628,7 +1616,6 @@ public:
         return {IoStatus::ok, count};
     }
     IoResult write(std::span<const std::byte> bytes) override { return inner_.write(bytes); }
-    bool pending() const override { return !held_.empty(); }
 
 private:
     test::PlainTransport inner_;
@@ -1689,7 +1676,6 @@ void a_busy_client_leaves_time_for_others() {
             return result;
         }
         IoResult write(std::span<const std::byte> bytes) override { return inner_.write(bytes); }
-        bool pending() const override { return false; }
 
     private:
         test::PlainTransport inner_;
@@ -1731,7 +1717,6 @@ void an_unfinished_handshake_times_out() {
         IoStatus handshake() override { return IoStatus::want_read; }
         IoResult read(std::span<std::byte>) override { return {IoStatus::failed, 0}; }
         IoResult write(std::span<const std::byte>) override { return {IoStatus::failed, 0}; }
-        bool pending() const override { return false; }
 
     private:
         test::PlainTransport inner_;
@@ -1761,7 +1746,6 @@ int main() {
     login_opens_a_session_that_lists_and_leaves();
     a_disconnect_closes_the_session();
     refused_logins_close_the_session();
-    a_fixed_user_needs_no_login();
     an_invalid_limit_is_refused();
 
     files_of_every_size_round_trip({}, {});

@@ -78,9 +78,7 @@ Access FakeIdentities::access(const Identity& identity) {
         ++unknown_answers_;
         return Access::unknown;
     }
-    // A fixed user has no token.
-    const bool replaced =
-        !identity.credential.empty() && identity.credential != std::to_string(tokens_[user]);
+    const bool replaced = identity.credential != std::to_string(tokens_[user]);
     return replaced || revoked_.contains(user) ? Access::revoked : Access::allowed;
 }
 

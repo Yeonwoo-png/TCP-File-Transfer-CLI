@@ -32,16 +32,14 @@ public:
     // ok when the stream is ready for data. May be called repeatedly.
     [[nodiscard]] virtual IoStatus handshake() = 0;
 
-    // ok delivers at least one byte into a nonempty buffer.
+    // ok delivers at least one byte into a nonempty buffer. More may be buffered that polling
+    // the descriptor cannot see, so read until the status is another one.
     [[nodiscard]] virtual IoResult read(std::span<std::byte> buffer) = 0;
 
     // ok accepts at least one byte of a nonempty span. With any other status the peer
     // cannot have received the last byte offered. After want_read or want_write,
     // callers offer the same bytes again.
     [[nodiscard]] virtual IoResult write(std::span<const std::byte> bytes) = 0;
-
-    // Decrypted input is buffered that epoll cannot see.
-    [[nodiscard]] virtual bool pending() const = 0;
 };
 
 } // namespace tcli

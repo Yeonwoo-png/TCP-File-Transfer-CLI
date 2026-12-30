@@ -52,8 +52,7 @@ target_compile_features(tcli_auth PUBLIC cxx_std_20)
 target_include_directories(tcli_auth PUBLIC include)
 target_link_libraries(tcli_auth PRIVATE tcli_sha256 SQLite3::SQLite3)
 
-set(tcli_server_sources src/workers.cpp src/server.cpp src/server_session.cpp src/server_transfer.cpp)
-add_library(tcli_server ${tcli_server_sources})
+add_library(tcli_server src/workers.cpp src/server.cpp src/server_session.cpp src/server_transfer.cpp)
 target_link_libraries(tcli_server PUBLIC tcli_store Threads::Threads)
 
 add_executable(tcli apps/tcli.cpp apps/connect.cpp)
@@ -117,10 +116,9 @@ if(BUILD_TESTING)
     add_test(NAME auth_store_tests COMMAND auth_store_tests)
     set_tests_properties(auth_store_tests PROPERTIES TIMEOUT 60)
 
-    # The server, built with a fixed test identity. Never link this into a deployable binary.
-    add_library(tcli_test_server ${tcli_server_sources} tests/support/loopback.cpp)
-    target_compile_definitions(tcli_test_server PUBLIC TCLI_LOOPBACK_IDENTITY)
-    target_link_libraries(tcli_test_server PUBLIC tcli_store tcli_client tcli_test_support Threads::Threads)
+    # The server on a loopback port, with made-up users. Never link this into a deployable binary.
+    add_library(tcli_test_server tests/support/loopback.cpp)
+    target_link_libraries(tcli_test_server PUBLIC tcli_server tcli_client tcli_test_support)
 
     # The server tests inject faults beneath SQLite, so they link it directly.
     add_executable(server_tests tests/server_tests.cpp)

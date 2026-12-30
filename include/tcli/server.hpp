@@ -5,8 +5,6 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <optional>
-#include <string>
 
 #include <tcli/identities.hpp>
 #include <tcli/log.hpp>
@@ -37,10 +35,6 @@ struct Limits {
     std::chrono::milliseconds unanswered_limit{60'000};
     // A job that runs this long is reported, once.
     std::chrono::milliseconds slow_job{60'000};
-#ifdef TCLI_LOOPBACK_IDENTITY
-    // Every connection starts as this user, without AUTH. Compiled only into test support.
-    std::optional<std::string> fixed_user = std::nullopt;
-#endif
 };
 
 struct ServerStats {

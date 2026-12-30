@@ -40,7 +40,7 @@ Numbers below are decimal. Each message has a UTF-8 JSON object. Use the two byt
 
 ## Exchanges
 
-1. **Session.** After verified TLS, AUTH expects SUCCESS or an authentication error. Reject failed authentication and close. The test harness can inject an identity outside this wire exchange. DISCONNECT at idle closes the session.
+1. **Session.** After verified TLS, AUTH expects SUCCESS or an authentication error. Reject failed authentication and close. DISCONNECT at idle closes the session.
 2. **Upload.** UPLOAD ends after metadata. Reject invalid requests before READY. On acceptance send READY with the reserved candidate revision ID. Receive the exact body and trailer. After successful durable publication, send SUCCESS with the same ID. To cancel while waiting for READY, the client closes the connection. Never send CANCEL into a stream that might already expect file bytes.
 3. **Download.** DOWNLOAD yields ERROR or FILE_INFO. After FILE_INFO the client replies with CANCEL and waits for SUCCESS to reuse the session, or sends READY. Only after READY does the server send the body and trailer. The trailer ends a normal download with no further control reply. Client success requires local verification and publication.
 4. **Interruption.** Close to cancel mid-body. After full submission the server completes verification and eligible publication even if the socket closes. If the upload result is unknown, display the revision ID. Compare it with an authorized LIST entry after reconnect. Never retry automatically. A name match alone is insufficient.

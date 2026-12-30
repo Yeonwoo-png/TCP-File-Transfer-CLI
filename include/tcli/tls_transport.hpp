@@ -29,7 +29,6 @@ public:
     [[nodiscard]] IoStatus handshake() override;
     [[nodiscard]] IoResult read(std::span<std::byte> buffer) override;
     [[nodiscard]] IoResult write(std::span<const std::byte> bytes) override;
-    [[nodiscard]] bool pending() const override;
 
     // Why the stream failed, such as "certificate has expired". Empty until then. Never
     // contains text from the peer.

@@ -63,15 +63,7 @@ Server::Loop::Connection::Connection(std::uint64_t number, std::string peer,
                                      std::unique_ptr<Transport> stream, const Limits& limits)
     : id(number), address(std::move(peer)), transport(std::move(stream)),
       conversation(Role::server), decoder(limits.max_file_size),
-      deadline(Clock::now() + limits.login_timeout) {
-#ifdef TCLI_LOOPBACK_IDENTITY
-    if (limits.fixed_user) {
-        conversation = Conversation::authenticated(Role::server);
-        identity.user = *limits.fixed_user;
-        logged_in = true;
-    }
-#endif
-}
+      deadline(Clock::now() + limits.login_timeout) {}
 
 Server::Loop::Loop(int listening_socket, TransportFactory factory, Identities& users, Store& files,
                    Limits limit, Log sink)

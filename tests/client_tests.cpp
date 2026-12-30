@@ -800,7 +800,6 @@ public:
     explicit EndlessBody(const CancelEvent& cancel) : cancel_(cancel) {}
     [[nodiscard]] int fd() const override { return cancel_.event.fd; }
     [[nodiscard]] IoStatus handshake() override { return IoStatus::ok; }
-    [[nodiscard]] bool pending() const override { return true; }
     [[nodiscard]] IoResult write(std::span<const std::byte> bytes) override {
         ++requests_;
         return {IoStatus::ok, bytes.size()};

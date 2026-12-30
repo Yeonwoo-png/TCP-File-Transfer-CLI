@@ -24,7 +24,7 @@ struct ClientOptions {
     // Any event on this descriptor cancels the running operation, so a signal handler can
     // write to an eventfd or a pipe. The caller owns it, and drains it before going on.
     int cancel_fd = -1;
-    // For a loopback harness whose server injects an identity. There is no AUTH exchange.
+    // For tests against a scripted server that expects no AUTH exchange.
     bool authenticated = false;
 };
 
