@@ -49,8 +49,8 @@ struct ServerStats {
 // owns the socket even when it throws, which refuses the connection as null does.
 using TransportFactory = std::function<std::unique_ptr<Transport>(int socket)>;
 
-// One thread runs every connection. Store calls run on workers. Identities calls run on them
-// too as part of a request, but logins and checks alone have a thread of their own.
+// One thread runs every connection. Store calls run on workers, and Identities calls on a
+// thread of their own.
 class Server {
 public:
     // Owns the listening socket. The identities and the store must outlive the server.

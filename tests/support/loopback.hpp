@@ -50,8 +50,7 @@ public:
     int checks(std::string_view user);         // Finished calls of access for this user.
 
     Gate login;     // Passed by every authenticate call.
-    Gate held;      // Passed by access for the user "held", to occupy workers.
-    Gate admission; // Passed by access for every other user.
+    Gate admission; // Passed by every access call.
 
 private:
     std::mutex mutex_;
@@ -61,6 +60,12 @@ private:
     bool broken_ = false;
     int unknown_answers_ = 0;
 };
+
+// Passed by every LIST, begin_upload and open of the store for the user "held", to occupy
+// storage workers. The linker routes these calls through here, see CMakeLists.txt.
+extern Gate& held_storage;
+// How many such calls the server made for this user, in the whole program.
+int storage_requests(std::string_view user);
 
 class TempDirectory {
 public:

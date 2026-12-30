@@ -754,14 +754,14 @@ void a_deferred_transfer_resumes_without_traffic() {
     const auto third_revision = third.start_upload("third", third_bytes.size());
     const auto third_job = dispatch.latest();
 
-    server.identities.held.close();
+    test::held_storage.close();
     holder.write(frame(List{}));
-    server.identities.held.await_arrivals(1);
+    test::held_storage.await_arrivals(1);
     const auto held_job = dispatch.latest();
     const std::uint64_t second_before = second_traffic.in;
     const std::uint64_t third_before = third_traffic.in;
     second.write(second_bytes + digest_of(second_bytes));
-    dispatch.await_accepted(second_job, 2);
+    dispatch.await_accepted(second_job, 3);
     third.write(third_bytes + digest_of(third_bytes));
     dispatch.await_refused(third_job, 1);
     rig.await_in(second_traffic, second_before + 2'000);
@@ -773,17 +773,17 @@ void a_deferred_transfer_resumes_without_traffic() {
     hold_after_signal = true;
     disk_writes.hold(second_bytes.substr(0, 1000));
     const int refused = dispatch.refused(third_job);
-    server.identities.held.open();
+    test::held_storage.open();
     after_signal.await_arrivals(1);
     CHECK(std::holds_alternative<ListResult>(holder.expect()));
-    CHECK(dispatch.taken(held_job) == 1);
+    CHECK(dispatch.taken(held_job) == 2);
     dispatch.await_refused(third_job, refused + 2);
-    CHECK(dispatch.accepted(third_job) == 1);
+    CHECK(dispatch.accepted(third_job) == 2);
     const std::uint64_t traffic = second_traffic.in + third_traffic.in;
     after_signal.open();
     disk_writes.await();
-    dispatch.await_accepted(third_job, 2);
-    CHECK(dispatch.taken(second_job) == 1); // Its write is still held.
+    dispatch.await_accepted(third_job, 3);
+    CHECK(dispatch.taken(second_job) == 2); // Its write is still held.
     CHECK(second_traffic.in + third_traffic.in == traffic);
 
     disk_writes.release();
@@ -823,7 +823,7 @@ void an_unhandled_result_defers_the_next_job(bool disconnect) {
     const int refused = dispatch.refused(second_job);
     Raw visitor(server.connect());
     dispatch.await_refused(second_job, refused + 1);
-    CHECK(dispatch.accepted(second_job) == 1);
+    CHECK(dispatch.accepted(second_job) == 2);
     CHECK(server.server().stats().payload_buffers == 4);
 
     dispatch.deliver();
@@ -918,7 +918,7 @@ void held_back_jobs_keep_their_order() {
     for (std::size_t i = 1; i < 4; ++i) {
         peers[i]->write(i == 2 ? bytes : bytes + digest_of(bytes));
         flush_as(server, "bob"); // The loop has seen it.
-        CHECK(dispatch.accepted(jobs[i]) == 1 && dispatch.refused(jobs[i]) == 0);
+        CHECK(dispatch.accepted(jobs[i]) == 2 && dispatch.refused(jobs[i]) == 0);
     }
     peers[2]->close(); // Its write never runs, only its cleanup.
     flush_as(server, "bob");
@@ -995,7 +995,7 @@ void a_slow_job_is_reported_once() {
 
 // 017
 
-enum class Late { login, list, upload_admission, download_admission, write, publish, read };
+enum class Late { login, check, list, upload_admission, download_admission, write, publish, read };
 
 // A leaves while a worker is busy for it. B gets A's descriptor number and is in the middle
 // of an upload of its own when A's result arrives.
@@ -1021,7 +1021,7 @@ void a_late_result_misses_the_next_owner_of_the_descriptor(Late kind) {
     if (kind != Late::login) {
         a->login("held");
     }
-    std::function<void()> release = [&] { server.identities.held.open(); };
+    std::function<void()> release = [&] { test::held_storage.open(); };
     switch (kind) {
     case Late::login:
         server.identities.login.close();
@@ -1029,14 +1029,20 @@ void a_late_result_misses_the_next_owner_of_the_descriptor(Late kind) {
         server.identities.login.await_arrivals(1);
         release = [&] { server.identities.login.open(); };
         break;
+    case Late::check:
+        server.identities.admission.close();
+        a->write(frame(List{}));
+        server.identities.admission.await_arrivals(1);
+        release = [&] { server.identities.admission.open(); };
+        break;
     case Late::list:
     case Late::upload_admission:
     case Late::download_admission:
-        server.identities.held.close();
+        test::held_storage.close();
         a->write(frame(kind == Late::list               ? Message{List{}}
                        : kind == Late::upload_admission ? Message{Upload{"new", 3}}
                                                         : Message{Download{"stored"}}));
-        server.identities.held.await_arrivals(1);
+        test::held_storage.await_arrivals(1);
         break;
     case Late::write:
         (void)a->start_upload("new", bytes.size());
@@ -1085,11 +1091,11 @@ void a_late_result_misses_the_next_owner_of_the_descriptor(Late kind) {
     CHECK(rig.wire.last().socket == descriptor);
     CHECK(dispatch.taken(late) == taken); // A's job is still running.
 
-    if (kind == Late::login) {
+    if (kind == Late::login || kind == Late::check) { // Another login would have to wait.
         release();
         dispatch.await_taken(late, taken + 1);
         flush(bystander);
-        b.write(frame(List{})); // A's login must not have opened B's session.
+        b.write(frame(List{})); // Nothing of A's opened B's session.
         CHECK(b.ended());
     } else {
         b.login("bob");
@@ -1155,20 +1161,20 @@ void mismatched_results_leave_the_operation_alone() {
 void a_late_admission_spares_the_new_upload() {
     Rig rig(Setup{small_limits()});
     auto& server = rig.server;
-    Raw cancelled(server, "alice"), fresh(server, "alice");
-    server.identities.admission.close();
+    Raw cancelled(server, "held"), fresh(server, "held");
+    test::held_storage.close();
     cancelled.write(frame(Upload{"a", 5}));
-    server.identities.admission.await_arrivals(1);
+    test::held_storage.await_arrivals(1);
     const auto late = dispatch.latest();
     cancelled.close();
     server.await([](const ServerStats& now) { return now.connections == 1; });
 
-    server.identities.admission.hold_only_waiting();
+    test::held_storage.hold_only_waiting();
     const auto bytes = pattern(2'500, 11);
     const auto revision = fresh.start_upload("a", bytes.size());
     fresh.write(bytes.substr(0, 1'500));
-    server.identities.admission.open();
-    dispatch.await_taken(late, 1);
+    test::held_storage.open();
+    dispatch.await_taken(late, 2);
     server.await([](const ServerStats& now) { return now.transfers == 1; });
     fresh.write(bytes.substr(1'500) + digest_of(bytes));
     CHECK(fresh.expect() == Message{Success{revision}});
@@ -1495,7 +1501,7 @@ int main() {
         an_unhandled_result_defers_the_next_job(disconnect);
     }
 
-    for (const auto kind : {Late::login, Late::list, Late::upload_admission,
+    for (const auto kind : {Late::login, Late::check, Late::list, Late::upload_admission,
                             Late::download_admission, Late::write, Late::publish, Late::read}) {
         a_late_result_misses_the_next_owner_of_the_descriptor(kind);
     }

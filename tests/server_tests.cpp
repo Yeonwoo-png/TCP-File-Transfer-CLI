@@ -228,18 +228,18 @@ LoopbackOptions with(Limits limits) {
     return options;
 }
 
-// Holds every worker of a server until the gate for the user "held" opens.
+// Holds storage workers of a server until held_storage opens. One user gets half of them.
 class HeldWorkers {
 public:
     HeldWorkers(Loopback& server, int workers) {
         for (int i = 0; i < workers; ++i) {
             sessions_.push_back(std::make_unique<Raw>(server, "held"));
         }
-        server.identities.held.close();
+        test::held_storage.close();
         for (auto& session : sessions_) {
             session->write(frame(List{}));
         }
-        server.identities.held.await_arrivals(workers);
+        test::held_storage.await_arrivals(workers);
     }
 
 private:
@@ -481,7 +481,7 @@ void bytes_left_behind_by_a_disconnect_count(bool reset, bool complete) {
         }
         expect_no_spin(server);
         CHECK(server.server().stats().payload_buffers == 2);
-        server.identities.held.open();
+        test::held_storage.open();
         server.await_idle();
     }
     std::vector<FileInfo> expected;
@@ -573,20 +573,20 @@ void early_bytes_close_the_session() {
     CHECK(login.ended());
 
     // The same in two writes, while the request is with a worker.
-    server.identities.admission.close();
-    for (const Message& request :
-         {Message{Upload{"a", 3}}, Message{List{}}, Message{Download{"a"}}}) {
-        Raw peer(server, "alice");
-        peer.write(frame(request));
-        server.identities.admission.await_arrivals(1);
-        peer.write(body);
-        CHECK(peer.ended());
-        server.identities.admission.open();
-        server.await_idle();
-        server.identities.admission.close();
+    for (auto* const gate : {&server.identities.admission, &test::held_storage}) {
+        for (const Message& request :
+             {Message{Upload{"a", 3}}, Message{List{}}, Message{Download{"a"}}}) {
+            Raw peer(server, "held");
+            gate->close();
+            peer.write(frame(request));
+            gate->await_arrivals(1);
+            peer.write(body);
+            CHECK(peer.ended());
+            gate->open();
+            server.await_idle();
+        }
     }
-    server.identities.admission.open();
-    server.await_idle();
+    CHECK(visible(server, "held").empty());
     CHECK(visible(server).empty());
 
     // A client may not speak during a download body either.
@@ -666,31 +666,37 @@ void an_interrupted_download_leaves_nothing() {
 
 void a_cancelled_upload_never_comes_back() {
     Loopback server;
-    {
-        Raw early(server, "alice");
-        server.identities.admission.close();
+    const auto leave = [&](Gate& gate, std::size_t transfers) {
+        Raw early(server, "held");
+        gate.close();
         early.write(frame(Upload{"a", 3}));
-        server.identities.admission.await_arrivals(1);
+        gate.await_arrivals(1);
         early.close();
         server.await(no_connections);
-        CHECK(server.server().stats().transfers == 1);
-        server.identities.admission.open();
+        CHECK(server.server().stats().transfers == transfers);
+        gate.open();
         server.await_idle();
-    }
+    };
+    const int before = test::storage_requests("held");
+    leave(server.identities.admission, 0); // No slot before the user was checked.
+    Raw(server, "bob").ask(List{});        // By now the check is handled.
+    CHECK(test::storage_requests("held") == before);
+    leave(test::held_storage, 1);
+    CHECK(test::storage_requests("held") == before + 1);
     {
-        Raw late(server, "alice");
+        Raw late(server, "held");
         late.write(frame(Upload{"a", 3}));
         server.await([](const ServerStats& now) { return now.payload_buffers == 2; });
         late.close(); // READY is on its way and nobody will read it.
         server.await_idle();
     }
     CHECK(server.server().stats().payload_buffers == 0);
-    CHECK(visible(server).empty());
-    Raw fresh(server, "alice");
+    CHECK(visible(server, "held").empty());
+    Raw fresh(server, "held");
     const auto revision = fresh.start_upload("a", 3);
     fresh.write("abc" + digest_of("abc"));
     CHECK(fresh.expect() == Message{Success{revision}});
-    CHECK((visible(server) == std::vector{FileInfo{"a", 3, revision}}));
+    CHECK((visible(server, "held") == std::vector{FileInfo{"a", 3, revision}}));
 }
 
 // Capacity
@@ -921,6 +927,7 @@ void a_cancelled_deferred_job_never_runs() {
     Loopback server(std::move(options));
     Raw peer(server, "alice"), uploader(server, "alice");
     (void)uploader.start_upload("b", 3);
+    const int before = test::storage_requests("alice");
     {
         const HeldWorkers held(server, 1);
         peer.write(frame(Upload{"a", 3}));
@@ -930,10 +937,10 @@ void a_cancelled_deferred_job_never_runs() {
         CHECK(uploader.silent());
         uploader.close();
         server.await([](const ServerStats& now) { return now.connections == 1; });
-        server.identities.held.open();
+        test::held_storage.open();
         server.await_idle();
     }
-    CHECK(server.identities.checks("alice") == 1); // Only the admission of b.
+    CHECK(test::storage_requests("alice") == before); // The upload of a never reached the store.
     CHECK(server.server().stats().payload_buffers == 0);
     Raw fresh(server, "alice");
     (void)fresh.start_upload("b", 3);
@@ -954,7 +961,7 @@ void a_complete_upload_survives_deferral() {
         CHECK(peer.silent());
         peer.close();
         server.await([](const ServerStats& now) { return now.connections == 1; });
-        server.identities.held.open();
+        test::held_storage.open();
         server.await_idle();
     }
     CHECK((visible(server) == std::vector{FileInfo{"a", 3, revision}}));
@@ -1086,6 +1093,37 @@ void a_spared_session_closes_after_its_answer() {
     CHECK(std::chrono::steady_clock::now() - start < 1s);
 }
 
+// Lookups that never return hold up requests, but not transfers that were admitted.
+void a_stuck_user_database_spares_transfers() {
+    Loopback server;
+    Raw uploading(server, "alice"), offered(server, "alice"), storing(server, "alice");
+    const auto stored = storing.start_upload("stored", 3);
+    storing.write("abc" + digest_of("abc"));
+    CHECK(storing.expect() == Message{Success{stored}});
+    const auto revision = uploading.start_upload("a", 3);
+    CHECK(std::holds_alternative<FileInfo>(offered.ask(Download{"stored"})));
+    std::vector<std::unique_ptr<Raw>> asking;
+    for (const auto* user : {"bob", "carol", "dave"}) {
+        for (int i = 0; i < 4; ++i) {
+            asking.push_back(std::make_unique<Raw>(server, user));
+        }
+    }
+    server.identities.admission.close();
+    for (auto& peer : asking) {
+        peer->write(frame(List{}));
+    }
+    server.identities.admission.await_arrivals(1);
+    uploading.write("abc" + digest_of("abc"));
+    CHECK(uploading.expect() == Message{Success{revision}});
+    offered.write(frame(Ready{}));
+    CHECK(offered.take(3 + 32) == "abc" + digest_of("abc"));
+    CHECK(asking.front()->silent());
+    server.identities.admission.open();
+    for (auto& peer : asking) {
+        CHECK(peer->expect() == Message{ListResult{}});
+    }
+}
+
 // A request that waits for storage ends without a reply, whatever ends the session.
 enum class Ending { revocation, unanswered, stop };
 
@@ -1112,6 +1150,8 @@ void a_waiting_request_is_not_answered(Ending ending) {
     waiting[0]->write(frame(List{}));
     waiting[1]->write(frame(Upload{"b", 3}));
     waiting[2]->write(frame(Download{"a"}));
+    // All three users were checked, as the last two hold a slot.
+    server.await([](const ServerStats& now) { return now.transfers == 3; });
     CHECK(waiting[0]->silent());
     switch (ending) {
     case Ending::revocation:
@@ -1623,7 +1663,7 @@ void a_server_wait_pauses_the_window() {
             peer.write(std::string(200, 'x'));
             std::this_thread::sleep_for(700ms);
             CHECK(server.server().stats().transfers == 1);
-            server.identities.held.open();
+            test::held_storage.open();
         }
         peer.write("x" + digest_of(std::string(201, 'x')));
         CHECK(peer.expect() == Message{Success{revision}});
@@ -1635,7 +1675,7 @@ void a_server_wait_pauses_the_window() {
         const HeldWorkers held(server, 1);
         peer.write(std::string(200, 'x')); // Less than a window needs.
         std::this_thread::sleep_for(400ms);
-        server.identities.held.open();
+        test::held_storage.open();
     }
     CHECK(dribble_until_ended(peer) < 250ms); // Only the last third was left.
 }
@@ -1930,6 +1970,7 @@ int main() {
     a_revocation_ends_sessions_and_transfers(true);
     a_revocation_spares_an_upload_that_arrived();
     a_spared_session_closes_after_its_answer();
+    a_stuck_user_database_spares_transfers();
     a_waiting_request_is_not_answered(Ending::revocation);
     a_waiting_request_is_not_answered(Ending::unanswered);
     a_waiting_request_is_not_answered(Ending::stop);

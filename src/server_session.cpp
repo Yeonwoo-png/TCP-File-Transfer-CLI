@@ -149,7 +149,7 @@ Server::Loop::WaitEvents Server::Loop::read_frame(Connection& connection) {
         connection.retiring = true;
         reply(connection, ErrorReply{std::string(wire_code(rejected->error))});
     } else {
-        refuse(connection, wire_code(rejected->error));
+        check(connection, Refusal{std::string(wire_code(rejected->error))});
     }
     return std::nullopt;
 }
@@ -241,11 +241,11 @@ void Server::Loop::handle(Connection& connection, Message& message) {
     if (auto* auth = std::get_if<Auth>(&message)) {
         log_in(connection, std::move(auth->token));
     } else if (auto* request = std::get_if<List>(&message)) {
-        list(connection, std::move(*request));
+        check(connection, std::move(*request));
     } else if (auto* upload = std::get_if<Upload>(&message)) {
-        admit(connection, std::move(*upload));
+        check(connection, std::move(*upload));
     } else if (auto* download = std::get_if<Download>(&message)) {
-        admit(connection, std::move(*download));
+        check(connection, std::move(*download));
     } else if (std::holds_alternative<Ready>(message)) {
         read_ahead(*operation_of(connection));
     } else if (std::holds_alternative<Cancel>(message)) {

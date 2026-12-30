@@ -16,7 +16,6 @@
 #include <set>
 #include <span>
 #include <string>
-#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -28,7 +27,8 @@
 // Everything here runs on the loop's thread. Blocking work goes to a worker as a job, and its
 // result comes back through finish_jobs to an on_..._done handler. One upload, for example:
 //
-//   drive -> read_frame -> admit          job: check the user, reserve the name
+//   drive -> read_frame -> check          job: check the user
+//   on_checked -> start                   takes a slot. Job: reserve the name
 //   on_upload_admitted -> offer           sends READY
 //   drive -> read_body -> store_next      job: write one buffer, repeated by on_write_done
 //   store_next, once all has arrived      job: verify and publish
@@ -114,18 +114,24 @@ struct Server::Loop {
         std::deque<std::uint64_t> deferred;                     // Operations, oldest first.
     };
 
+    // What a client asked for, or the ERROR for a request that was malformed.
+    struct Refusal {
+        std::string code;
+    };
+    using Request = std::variant<Refusal, List, Upload, Download>;
+
     // Everything behind one request. At most one job at a time, deferred or running.
     struct Operation {
         using Handler = void (Loop::*)(Operation&, Completion&);
         enum class Job { none, deferred, running };
 
         JobId id;
-        Pool* pool = nullptr; // For all of its jobs.
+        Pool* pool = nullptr; // For its next job. Identity jobs come first.
         std::string user;     // Whose share its jobs and its slot count against.
         Job job = Job::none;
         std::optional<Work> deferred;
         Handler handler = nullptr;
-        std::string refusal;                // For a request that only awaits its ERROR.
+        Request request;                    // Until its user was checked.
         std::unique_ptr<Transfer> transfer; // Only for a transfer that got a slot.
     };
 
@@ -202,18 +208,20 @@ struct Server::Loop {
     void submit_deferred(Pool& pool);
     void report_slow_jobs();
     void submit(Operation& operation, Work work, Operation::Handler handler);
-    Operation& create_operation(std::uint64_t connection_id, Pool& pool);
-    Operation& begin_operation(Connection& connection, Pool& pool);
+    Operation& create_operation(std::uint64_t connection_id);
+    Operation& begin_operation(Connection& connection);
     void end_operation(Operation& operation);
     void abandon_operation(Operation& operation); // Its connection is gone.
     [[nodiscard]] Operation* operation_of(const Connection& connection) const;
     Connection* owner_of(const Operation& operation);
 
     void log_in(Connection& connection, std::string token);
-    void refuse(Connection& connection, std::string_view code);
-    void list(Connection& connection, List request);
-    void admit(Connection& connection, Upload request);
-    void admit(Connection& connection, Download request);
+    void check(Connection& connection, Request request);
+    void start(Operation& operation, Connection& connection, Refusal& refusal);
+    void start(Operation& operation, Connection& connection, List& request);
+    void start(Operation& operation, Connection& connection, Upload& request);
+    void start(Operation& operation, Connection& connection, Download& request);
+    bool take_slot(Operation& operation, Connection& connection);
     void sweep();
     struct Ended {
         std::size_t sessions = 0;
@@ -224,7 +232,7 @@ struct Server::Loop {
 
     // What happens on the loop once a job has finished.
     void on_login_done(Operation& operation, Completion& done);
-    void on_refusal_checked(Operation& operation, Completion& done);
+    void on_checked(Operation& operation, Completion& done);
     void on_list_done(Operation& operation, Completion& done);
     void on_upload_admitted(Operation& operation, Completion& done);
     void on_download_admitted(Operation& operation, Completion& done);
@@ -234,8 +242,6 @@ struct Server::Loop {
     void on_read_done(Operation& operation, Completion& done);
     void on_release_done(Operation& operation, Completion& done);
 
-    template <class T, class Request>
-    void admit_transfer(Connection& connection, Request request, Operation::Handler handler);
     template <class T>
     Connection* settle_admission(Operation& operation, Completion& done,
                                  std::optional<T>& resource);
@@ -256,7 +262,8 @@ struct Server::Loop {
     const Limits limits;
     const Log log;
     const std::uint64_t min_progress; // File data that earns the next window.
-    // Only asks who a user is, so that slow storage cannot delay logins and revocations.
+    // The only one that asks who a user is, so that neither slow storage nor a slow user
+    // database holds up the other.
     Pool identity_jobs;
     Pool storage_jobs;
 

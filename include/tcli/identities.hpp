@@ -19,7 +19,7 @@ struct Identity {
 enum class Access { allowed, revoked, unknown };
 enum class LoginError { refused, unknown };
 
-class Identities { // Called from workers.
+class Identities { // The server calls it from one thread, which is not its event loop.
 public:
     virtual ~Identities() = default;
 

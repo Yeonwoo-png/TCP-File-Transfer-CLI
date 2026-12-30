@@ -416,11 +416,12 @@ The server used to compare only the total of all promised space with the free sp
 
 ## 024 · Keep slow storage from blocking other users
 
-**Accepted · 29 December 2026**
+**Accepted · 29 December 2026. Amended · 29 December 2026**
 
 All jobs used to share one queue and four workers, and each transfer can have one job in progress. One user's eight transfers could occupy every worker with slow disk work. Others could then neither log in nor start a request, and revocations were not noticed. The standard is that of decision 021.
 
-- **Identity jobs have their own queue** with one thread. These are logins, the regular check for revocations and the check before a request is refused. They read only the user database.
+- **Identity jobs have their own queue** with one thread. These are logins, the regular check for revocations and the check of the user before every request. They read only the user database.
+- **The user first.** *(Amended.)* Every request first runs an identity job. Only if the user is allowed does the server look for a free slot, and only then does a storage job start. Storage jobs no longer read the user database, so a slow one cannot occupy the storage workers. The check is older when the storage job runs. The rule in decision 022 covers a revocation in between.
 - **Storage jobs of one user** run on at most half of the workers, rounded down but at least one. This includes admission, LIST, and the publication and cleanup of transfers whose client has gone. The default number of workers rises from 4 to 8, so one user can still occupy four.
 - **Order.** The event loop holds back jobs of a user who is at the limit and starts the oldest job of a user who is not. Each user's jobs keep their order. Holding a job back counts as a server wait under decision 021.
 - **Login limit.** Waiting for the login check still counts toward the 10 seconds. That limit protects the server from connections that have not logged in, so it does not follow the rule for server waits.
@@ -441,3 +442,5 @@ This amends decision 014, which put all jobs in one first-in, first-out queue. I
 - Disconnect a user during storage jobs. The jobs count toward the share until they finish, and the share is then free again exactly once.
 - Hold one storage job for more than 60 seconds. One line is logged, and the transfer completes once the job returns.
 - Run the benchmark before and after on the same machine, with a second user for the LIST requests. Upload and download throughput stay within 10 percent. Otherwise return to the owner before changing the share or the number of workers.
+- Hold every user lookup while an admitted upload finishes. It is published and answered.
+- Revoke a user, then request a transfer. The user gets FORBIDDEN and never holds a slot.

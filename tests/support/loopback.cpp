@@ -12,7 +12,55 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+using ListAnswer = std::variant<tcli::ListResult, tcli::RequestError, tcli::StoreError>;
+using UploadAnswer = std::variant<tcli::StagedUpload, tcli::StoreError>;
+using OpenAnswer = std::variant<tcli::StoredObject, tcli::StoreError>;
+
+// With external linkage, as the linker has to find them.
+#define STORE_CALL(result, name, symbol, argument)                                                 \
+    result real_##name(tcli::Store&, std::string_view, argument) asm("__real_" symbol);            \
+    result wrapped_##name(tcli::Store&, std::string_view, argument) asm("__wrap_" symbol);         \
+    result wrapped_##name(tcli::Store& store, std::string_view user, argument request) {           \
+        pass_storage(user);                                                                        \
+        return real_##name(store, user, request);                                                  \
+    }
+
+namespace {
+
+std::mutex requests_mutex;
+std::map<std::string, int, std::less<>> requests;
+
+void pass_storage(std::string_view user) {
+    {
+        const std::lock_guard lock(requests_mutex);
+        ++requests[std::string(user)];
+    }
+    if (user == "held") {
+        tcli::test::held_storage.pass();
+    }
+}
+
+} // namespace
+
+STORE_CALL(ListAnswer, list,
+           "_ZN4tcli5Store4listESt17basic_string_viewIcSt11char_traitsIcEERKNS_4ListE",
+           const tcli::List&)
+STORE_CALL(UploadAnswer, begin_upload,
+           "_ZN4tcli5Store12begin_uploadESt17basic_string_viewIcSt11char_traitsIcEERKNS_6UploadE",
+           const tcli::Upload&)
+STORE_CALL(OpenAnswer, open, "_ZN4tcli5Store4openESt17basic_string_viewIcSt11char_traitsIcEES4_",
+           std::string_view)
+
 namespace tcli::test {
+
+// Outlives the exit of a failed test, whose threads may still wait on it.
+Gate& held_storage = *new Gate;
+
+int storage_requests(std::string_view user) {
+    const std::lock_guard lock(requests_mutex);
+    const auto place = requests.find(user);
+    return place == requests.end() ? 0 : place->second;
+}
 
 using namespace std::literals;
 
@@ -71,7 +119,7 @@ std::variant<Identity, LoginError> FakeIdentities::authenticate(std::string_view
 
 Access FakeIdentities::access(const Identity& identity) {
     const auto& user = identity.user;
-    (user == "held" ? held : admission).pass();
+    admission.pass();
     const std::lock_guard lock(mutex_);
     checked_.emplace(user);
     if (broken_) {
@@ -146,7 +194,7 @@ Loopback::Loopback(LoopbackOptions options)
 
 Loopback::~Loopback() {
     identities.login.open();
-    identities.held.open();
+    held_storage.open();
     identities.admission.open();
     server_->stop();
     join();

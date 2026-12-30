@@ -119,6 +119,11 @@ if(BUILD_TESTING)
     # The server on a loopback port, with made-up users. Never link this into a deployable binary.
     add_library(tcli_test_server tests/support/loopback.cpp)
     target_link_libraries(tcli_test_server PUBLIC tcli_server tcli_client tcli_test_support)
+    # loopback.cpp can hold these calls of the server.
+    target_link_options(tcli_test_server INTERFACE
+        -Wl,--wrap=_ZN4tcli5Store4listESt17basic_string_viewIcSt11char_traitsIcEERKNS_4ListE
+        -Wl,--wrap=_ZN4tcli5Store12begin_uploadESt17basic_string_viewIcSt11char_traitsIcEERKNS_6UploadE
+        -Wl,--wrap=_ZN4tcli5Store4openESt17basic_string_viewIcSt11char_traitsIcEES4_)
 
     # The server tests inject faults beneath SQLite, so they link it directly.
     add_executable(server_tests tests/server_tests.cpp)

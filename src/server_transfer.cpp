@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <new>
 #include <set>
-#include <type_traits>
 
 namespace tcli {
 namespace {
@@ -15,15 +14,9 @@ struct LoggedIn {
 struct Checked {
     Access access;
 };
-struct Listed {
-    Access access;
-    std::optional<std::variant<ListResult, RequestError, StoreError>> page; // Only if allowed.
-};
+using Listed = std::variant<ListResult, RequestError, StoreError>;
 template <class T>
-struct Admitted {
-    Access access;
-    std::optional<std::variant<T, StoreError>> resource; // Only if allowed.
-};
+using Admitted = std::variant<T, StoreError>;
 struct Swept {
     std::vector<Identity> revoked;
     bool complete = true;
@@ -141,16 +134,16 @@ void Server::Loop::report_slow_jobs() {
     next_job_check = Clock::now() + Clock::duration(limits.slow_job) / 10;
 }
 
-Server::Loop::Operation& Server::Loop::create_operation(std::uint64_t connection_id, Pool& pool) {
+Server::Loop::Operation& Server::Loop::create_operation(std::uint64_t connection_id) {
     const JobId id{connection_id, next_id++};
     auto operation = std::make_unique<Operation>();
     operation->id = id;
-    operation->pool = &pool;
+    operation->pool = &identity_jobs;
     return *operations.emplace(id.operation, std::move(operation)).first->second;
 }
 
-Server::Loop::Operation& Server::Loop::begin_operation(Connection& connection, Pool& pool) {
-    auto& operation = create_operation(connection.id, pool);
+Server::Loop::Operation& Server::Loop::begin_operation(Connection& connection) {
+    auto& operation = create_operation(connection.id);
     operation.user = connection.identity.user;
     connection.operation = operation.id.operation;
     return operation;
@@ -193,15 +186,16 @@ Server::Loop::Connection* Server::Loop::owner_of(const Operation& operation) {
     return connection && connection->operation == operation.id.operation ? connection : nullptr;
 }
 
-// Login, LIST and refused requests. Every request has its user checked before the reply
-// says anything else. While that is unknown, no work starts, and the connection closes without
-// a reply, because FORBIDDEN would claim that the user was revoked.
+// Login and requests. An identity job first checks the user of every request, before the reply
+// says anything else and before the request takes a slot or a storage worker. While the answer
+// is unknown, no work starts and the connection closes without a reply, because FORBIDDEN
+// would claim that the user was revoked.
 
 void Server::Loop::log_in(Connection& connection, std::string token) {
     auto job = [&users = identities, token = std::move(token)] {
         return LoggedIn{users.authenticate(token)};
     };
-    submit(begin_operation(connection, identity_jobs), std::move(job), &Loop::on_login_done);
+    submit(begin_operation(connection), std::move(job), &Loop::on_login_done);
 }
 
 void Server::Loop::on_login_done(Operation& operation, Completion& done) {
@@ -223,43 +217,48 @@ void Server::Loop::on_login_done(Operation& operation, Completion& done) {
     drive(*connection);
 }
 
-void Server::Loop::refuse(Connection& connection, std::string_view code) {
-    auto& operation = begin_operation(connection, identity_jobs);
-    operation.refusal = code;
+void Server::Loop::check(Connection& connection, Request request) {
+    auto& operation = begin_operation(connection);
+    operation.request = std::move(request);
     auto job = [&users = identities, identity = connection.identity] {
         return Checked{users.access(identity)};
     };
-    submit(operation, std::move(job), &Loop::on_refusal_checked);
+    submit(operation, std::move(job), &Loop::on_checked);
 }
 
-void Server::Loop::on_refusal_checked(Operation& operation, Completion& done) {
+void Server::Loop::on_checked(Operation& operation, Completion& done) {
     auto* const connection = owner_of(operation);
-    auto code = std::move(operation.refusal);
+    const auto* const result = done.result.get_if<Checked>();
+    if (connection && result && result->access == Access::allowed) {
+        operation.pool = &storage_jobs;
+        std::visit([&](auto& request) { start(operation, *connection, request); },
+                   operation.request);
+        return;
+    }
     end_operation(operation);
     if (!connection) {
         return;
     }
-    const auto* const result = done.result.get_if<Checked>();
-    if (!result || result->access == Access::unknown) {
-        connection->broken = true;
-    } else if (result->access == Access::revoked) {
+    if (result && result->access == Access::revoked) {
         forbid(*connection);
     } else {
-        reply(*connection, ErrorReply{std::move(code)});
+        connection->broken = true;
     }
     drive(*connection);
 }
 
-void Server::Loop::list(Connection& connection, List request) {
-    auto job = [&users = identities, &files = store, identity = connection.identity,
-                request = std::move(request)] {
-        Listed result{users.access(identity), std::nullopt};
-        if (result.access == Access::allowed) {
-            result.page = files.list(identity.user, request);
-        }
-        return result;
+void Server::Loop::start(Operation& operation, Connection& connection, Refusal& refusal) {
+    const ErrorReply error{std::move(refusal.code)};
+    end_operation(operation);
+    reply(connection, error);
+    drive(connection);
+}
+
+void Server::Loop::start(Operation& operation, Connection&, List& request) {
+    auto job = [&files = store, user = operation.user, request = std::move(request)] {
+        return files.list(user, request);
     };
-    submit(begin_operation(connection, storage_jobs), std::move(job), &Loop::on_list_done);
+    submit(operation, std::move(job), &Loop::on_list_done);
 }
 
 void Server::Loop::on_list_done(Operation& operation, Completion& done) {
@@ -269,13 +268,11 @@ void Server::Loop::on_list_done(Operation& operation, Completion& done) {
         return;
     }
     auto* const result = done.result.get_if<Listed>();
-    if (!result || result->access == Access::unknown) {
+    if (!result) {
         connection->broken = true;
-    } else if (result->access == Access::revoked) {
-        forbid(*connection);
-    } else if (auto* page = std::get_if<ListResult>(&*result->page)) {
+    } else if (auto* page = std::get_if<ListResult>(result)) {
         reply(*connection, std::move(*page));
-    } else if (const auto* error = std::get_if<RequestError>(&*result->page)) {
+    } else if (const auto* error = std::get_if<RequestError>(result)) {
         reply(*connection, ErrorReply{std::string(wire_code(*error))});
     } else {
         connection->broken = true; // V1 has no code for a store that cannot be read.
@@ -313,7 +310,7 @@ void Server::Loop::sweep() {
         }
         return result;
     };
-    submit(create_operation(0, identity_jobs), std::move(job), &Loop::on_sweep_done);
+    submit(create_operation(0), std::move(job), &Loop::on_sweep_done);
 }
 
 void Server::Loop::on_sweep_done(Operation& operation, Completion& done) {
@@ -370,38 +367,35 @@ std::size_t Server::Loop::transfers_of(const std::string& user) const {
     }));
 }
 
-template <class T, class Request>
-void Server::Loop::admit_transfer(Connection& connection, Request request,
-                                  Operation::Handler handler) {
+// The slot of a transfer, or an answer that there is none.
+bool Server::Loop::take_slot(Operation& operation, Connection& connection) {
     if (counters.transfers == limits.transfers ||
-        transfers_of(connection.identity.user) >= limits.transfers_per_user) {
-        refuse(connection, "SERVER_BUSY");
-        return;
+        transfers_of(operation.user) >= limits.transfers_per_user) {
+        Refusal busy{"SERVER_BUSY"};
+        start(operation, connection, busy);
+        return false;
     }
-    auto& operation = begin_operation(connection, storage_jobs);
     operation.transfer = std::make_unique<Transfer>();
     ++counters.transfers;
-    auto job = [&users = identities, &files = store, identity = connection.identity,
-                request = std::move(request)] {
-        Admitted<T> result{users.access(identity), std::nullopt};
-        if (result.access == Access::allowed) {
-            if constexpr (std::is_same_v<T, StagedUpload>) {
-                result.resource = files.begin_upload(identity.user, request);
-            } else {
-                result.resource = files.open(identity.user, request.filename);
-            }
-        }
-        return result;
-    };
-    submit(operation, std::move(job), handler);
+    return true;
 }
 
-void Server::Loop::admit(Connection& connection, Upload request) {
-    admit_transfer<StagedUpload>(connection, std::move(request), &Loop::on_upload_admitted);
+void Server::Loop::start(Operation& operation, Connection& connection, Upload& request) {
+    if (take_slot(operation, connection)) {
+        auto job = [&files = store, user = operation.user, request = std::move(request)] {
+            return files.begin_upload(user, request);
+        };
+        submit(operation, std::move(job), &Loop::on_upload_admitted);
+    }
 }
 
-void Server::Loop::admit(Connection& connection, Download request) {
-    admit_transfer<StoredObject>(connection, std::move(request), &Loop::on_download_admitted);
+void Server::Loop::start(Operation& operation, Connection& connection, Download& request) {
+    if (take_slot(operation, connection)) {
+        auto job = [&files = store, user = operation.user, request = std::move(request)] {
+            return files.open(user, request.filename);
+        };
+        submit(operation, std::move(job), &Loop::on_download_admitted);
+    }
 }
 
 // Take over what the job opened. Null when there is nothing left to offer to a client.
@@ -409,10 +403,8 @@ template <class T>
 Server::Loop::Connection* Server::Loop::settle_admission(Operation& operation, Completion& done,
                                                          std::optional<T>& resource) {
     auto* const result = done.result.get_if<Admitted<T>>();
-    if (result && result->resource) {
-        if (auto* opened = std::get_if<T>(&*result->resource)) {
-            resource.emplace(std::move(*opened));
-        }
+    if (auto* const opened = result ? std::get_if<T>(result) : nullptr) {
+        resource.emplace(std::move(*opened));
     }
     auto* const connection = owner_of(operation);
     if (resource && connection) {
@@ -423,11 +415,7 @@ Server::Loop::Connection* Server::Loop::settle_admission(Operation& operation, C
         return nullptr;
     }
     end_operation(operation);
-    if (!result || result->access == Access::unknown) {
-        connection->broken = true;
-    } else if (result->access == Access::revoked) {
-        forbid(*connection);
-    } else if (const auto* code = refusal_code(std::get<StoreError>(*result->resource))) {
+    if (const auto* code = result ? refusal_code(std::get<StoreError>(*result)) : nullptr) {
         reply(*connection, ErrorReply{code});
     } else {
         connection->broken = true;
