@@ -154,7 +154,7 @@ Options parse_options(const std::vector<std::string>& arguments) {
 // Reads lines without blocking an interrupt and without a second buffer to lose input in.
 class LineReader {
 public:
-    enum class Status { line, end, interrupted };
+    enum class Status { line, end, interrupted, failed };
 
     Status next(std::string& line) {
         while (true) {
@@ -168,7 +168,7 @@ public:
                 if (errno == EINTR) {
                     continue;
                 }
-                return Status::end;
+                return Status::failed;
             }
             if (watched[1].revents != 0) {
                 (void)take_interrupt();
@@ -176,10 +176,13 @@ public:
             }
             std::array<char, 4096> bytes;
             const auto count = ::read(STDIN_FILENO, bytes.data(), bytes.size());
-            if (count < 0 && errno == EINTR) {
-                continue;
+            if (count < 0) {
+                if (errno == EINTR || errno == EAGAIN) {
+                    continue;
+                }
+                return Status::failed; // An incomplete last line is not run.
             }
-            if (count <= 0) {
+            if (count == 0) {
                 if (buffer_.empty()) {
                     return Status::end;
                 }
@@ -488,6 +491,10 @@ int run_commands(Session& session, LineReader& input, bool interactive) {
                 return 128 + SIGINT;
             }
             continue;
+        }
+        if (read == LineReader::Status::failed) {
+            std::cerr << "Cannot read commands from standard input.\n";
+            return 1;
         }
         if (read == LineReader::Status::end) {
             return status;

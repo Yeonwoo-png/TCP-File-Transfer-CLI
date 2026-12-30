@@ -6,6 +6,8 @@
 #include <tcli/tls_transport.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -14,6 +16,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -143,13 +146,20 @@ private:
 
 std::string client_program;
 
+struct Setup {
+    fs::path input = {}; // Read instead of the commands.
+};
+
 // A running client that reads the given commands. Its two outputs share one file.
 class Program {
 public:
-    Program(const ScriptedServer& server, std::string_view commands)
+    Program(const ScriptedServer& server, std::string_view commands, const Setup& setup = {})
         : output_(server.directory().path / "output") {
-        const auto input = server.directory().path / "input";
-        std::ofstream(input) << commands;
+        auto input = setup.input;
+        if (input.empty()) {
+            input = server.directory().path / "input";
+            std::ofstream(input) << commands;
+        }
         posix_spawn_file_actions_t files;
         CHECK(posix_spawn_file_actions_init(&files) == 0);
         CHECK(posix_spawn_file_actions_addopen(&files, 0, input.c_str(), O_RDONLY, 0) == 0);
@@ -173,15 +183,29 @@ public:
     // Everything it printed, once it has ended.
     std::string finish() {
         int status = 0;
-        CHECK(waitpid(std::exchange(id_, 0), &status, 0) > 0);
+        pid_t ended = 0;
+        for (int i = 0; i < 1'000 && ended == 0; ++i) {
+            ended = waitpid(id_, &status, WNOHANG);
+            std::this_thread::sleep_for(10ms);
+        }
+        if (ended == 0) {
+            kill(id_, SIGKILL);
+        }
+        CHECK(ended == id_);
+        id_ = 0;
         CHECK(WIFEXITED(status));
+        exit_status_ = WEXITSTATUS(status);
         std::ifstream file(output_, std::ios::binary);
         return {std::istreambuf_iterator<char>(file), {}};
     }
 
+    // How it ended, after finish.
+    [[nodiscard]] int exit_status() const { return exit_status_; }
+
 private:
     fs::path output_;
     pid_t id_ = 0;
+    int exit_status_ = -1;
 };
 
 // Without these a terminal shows the text and does nothing else.
@@ -290,6 +314,19 @@ void only_its_revision_confirms_an_unknown_upload() {
     CHECK(confirms(own) && !stays_unknown(own));
 }
 
+void unreadable_input_is_a_failure() {
+    const ScriptedServer server;
+    const auto status_with = [&](const Setup& setup) {
+        Program client(server, "", setup);
+        server.accept().log_in();
+        const auto output = client.finish();
+        CHECK((output.find("standard input") != output.npos) == !setup.input.empty());
+        return client.exit_status();
+    };
+    CHECK(status_with({.input = server.directory().path}) == 1); // Reading a directory fails.
+    CHECK(status_with({}) == 0);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -299,4 +336,5 @@ int main(int argc, char** argv) {
     a_server_cannot_control_the_terminal();
     a_revision_cannot_control_the_terminal();
     only_its_revision_confirms_an_unknown_upload();
+    unreadable_input_is_a_failure();
 }

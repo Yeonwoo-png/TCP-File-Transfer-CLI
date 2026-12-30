@@ -31,7 +31,14 @@ tcli> download report.pdf copy.pdf
 tcli> quit
 ```
 
-`list` prints the size, revision ID and name of each file. Commands can also come from a pipe or file. The exit status is 0 only if every command succeeded.
+`list` prints the size, revision ID and name of each file. Commands can also come from a pipe or file. The exit status of `tcli` is one of these:
+
+| Status | Meaning |
+| --- | --- |
+| 0 | Every command succeeded. |
+| 1 | A command failed, or the connection, the login, the input or the output did. An unknown upload outcome counts as failed, so read the message before you send a file again. |
+| 2 | The command line was wrong. |
+| 128 + N | Signal N ended the program, for example 143 for SIGTERM. Ctrl-C gives 130 while commands from a pipe or file run, but 1 before the login is complete. At the prompt of a terminal it does not end the program. |
 
 ## Server
 
