@@ -16,8 +16,8 @@
 
 namespace tcli {
 
-// uncertain: the commit may or may not have happened. The name stays reserved until a
-// later begin_upload for it, or a reopened store, settles the outcome.
+// uncertain: the commit may or may not have happened. The name stays reserved until the next
+// begin_upload for any name, or a reopened store, settles the outcome.
 enum class StoreError {
     already_exists,
     name_busy,

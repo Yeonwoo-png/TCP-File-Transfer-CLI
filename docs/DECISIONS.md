@@ -386,12 +386,13 @@ The check does not wait for slow storage, because [decision 024](#024--keep-slow
 
 ## 023 · Limit the disk space of one user
 
-**Accepted · 29 December 2026**
+**Accepted · 29 December 2026. Amended · 29 December 2026**
 
 The server used to compare only the total of all promised space with the free space. One user could declare eight files of 10 GiB, send nothing and hold 80 GiB, so that others got NO_SPACE. Reconnecting renewed this without end. The standard is that of decision 021.
 
 - **Share of the promises.** The promised space of one user, including the new upload, may be at most half of what is available to that user: the free space, less the 16 MiB database reserve, less the space promised to other users. The half is not configurable. The check of the total stays.
 - **Optional total.** `--space-per-user BYTES` limits what one user has in the store, with the same limit for everyone. It is off by default. It counts published files and the full declared size of each unfinished upload, including one whose commit is uncertain. Every file counts 4 KiB more than its size. Files in `store/lost/` have no owner and do not count.
+- **Settling uncertain uploads.** *(Amended.)* When any upload begins, the server settles all uncertain ones, whoever they belong to. This frees their names, removes files that were not published and ends double counting. Settling the database resolves all earlier commits at once, so settling one name at a time gained nothing. If it fails, the names stay reserved and the new upload goes on under the usual limits. While something is uncertain, a new upload waits for the database writer.
 - **At admission only.** An upload that was admitted is never stopped by either limit. Lowering the total deletes nothing and leaves LIST and downloads alone.
 - **Refusal.** Both limits answer NO_SPACE before READY and keep the session. The protocol does not change.
 
@@ -405,6 +406,7 @@ The server used to compare only the total of all promised space with the free sp
 - Race uploads of one user on several connections. Their promises never exceed the share, nor their files the total.
 - Write part of an upload under a total. The written part still counts. Abort it, and all of it is free again.
 - Leave a commit uncertain. It counts until it is settled.
+- Leave a commit uncertain although its record is visible. The user's next upload under another name counts it once.
 - Create empty files under a total. They are refused once their 4 KiB each reach it.
 - Restart with a lower total than a user already has. LIST and downloads work, and uploads get NO_SPACE.
 

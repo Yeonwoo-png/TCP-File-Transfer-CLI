@@ -873,7 +873,7 @@ void test_uncertain_commit_keeps_the_name() {
     CHECK(begin_error(store, "a") == StoreError::name_busy);
     CHECK(content_of(store, "before") == "kept");
 
-    // Once the database works again, the next request for the name settles it.
+    // Once the database works again, the next upload settles it.
     repair_wal();
     put(store, "a", "second try");
     CHECK(content_of(store, "a") == "second try");
@@ -1437,10 +1437,61 @@ void test_an_uncertain_upload_counts_until_settled() {
     TempRoot temp;
     Store store(temp.store(), {}, 2 * Store::file_overhead + 6);
     put(store, "before", "abc");
-    leave_uncertain(store, "a");
-    CHECK(begin_error(store, "b", 3) == StoreError::no_space);
-    CHECK(!begin_error(store, "a", 3)); // Settles it. The commit did not happen.
-    CHECK(!begin_error(store, "b", 3));
+    auto upload = begin(store, "a", 3);
+    CHECK(!upload.write(bytes_of("abc")));
+    wal_fault = WalFault::dead_after_sync;
+    CHECK(upload.publish(digest_of("abc")) == StoreError::uncertain);
+    CHECK(begin_error(store, "b", 3) == StoreError::no_space); // The database still fails.
+    CHECK(object_files(temp.store()).size() == 2);
+    repair_wal();
+    CHECK(!begin_error(store, "b", 3)); // The commit did not happen.
+    CHECK(object_files(temp.store()).size() == 1);
+}
+
+// The record is visible while the upload is still uncertain. It counts once.
+void test_a_visible_uncertain_upload_counts_once() {
+    TempRoot temp;
+    Store store(temp.store(), {}, 3 * Store::file_overhead + 9);
+    put(store, "before", "abc");
+    auto upload = begin(store, "a", 3);
+    CHECK(!upload.write(bytes_of("abc")));
+    wal_fault = WalFault::one_failed_sync_then_rebuild;
+    database_sync_fails = true;
+    CHECK(upload.publish(digest_of("abc")) == StoreError::uncertain);
+    database_sync_fails = false;
+    const auto page = store.list("alice", {});
+    CHECK(std::get<ListResult>(page).entries.size() == 2);
+    put(store, "b", "abc");
+    CHECK(begin_error(store, "c", 0) == StoreError::no_space);
+    CHECK(content_of(store, "a") == "abc");
+}
+
+// One upload settles all of them, whoever they belong to.
+void test_any_upload_settles_all_uncertain_ones() {
+    TempRoot temp;
+    std::vector<std::string> lines;
+    Store store(temp.store(), {.after_step = {},
+                               .log = [&](std::string_view line) { lines.emplace_back(line); }});
+    put(store, "before", "kept");
+    std::vector<StagedUpload> uploads;
+    for (const auto* name : {"a", "b", "c"}) {
+        uploads.push_back(begin(store, name, 3));
+        CHECK(!uploads.back().write(bytes_of("abc")));
+    }
+    wal_fault = WalFault::dead_after_sync;
+    for (auto& upload : uploads) {
+        CHECK(upload.publish(digest_of("abc")) == StoreError::uncertain);
+    }
+    const auto kept = object_files(temp.store()).size();
+    CHECK(kept == 4);
+    lines.clear();
+    CHECK(begin_error(store, "d") == std::nullopt); // Still works, but settles nothing.
+    CHECK(lines.size() == 1 && lines[0].starts_with("settle uncertain publications: "));
+    CHECK(object_files(temp.store()).size() == kept);
+    repair_wal();
+    CHECK(std::holds_alternative<StagedUpload>(store.begin_upload("bob", Upload{"d", 0})));
+    CHECK(object_files(temp.store()).size() == 1);
+    put(store, "a", "second try");
 }
 
 // The published files were just counted when another upload is published. It must have been
@@ -1711,6 +1762,8 @@ int main() {
     test_one_user_is_promised_half();
     test_the_space_of_one_user_is_limited();
     test_an_uncertain_upload_counts_until_settled();
+    test_a_visible_uncertain_upload_counts_once();
+    test_any_upload_settles_all_uncertain_ones();
     test_an_upload_published_during_admission_counts();
     test_racing_uploads_get_one_place(false);
     test_racing_uploads_get_one_place(true);

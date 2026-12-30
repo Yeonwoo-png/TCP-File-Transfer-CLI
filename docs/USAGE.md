@@ -44,7 +44,7 @@ tcli> quit
 - Uploads are refused with `NO_SPACE` for one of three reasons:
   - They would leave less than 16 MiB free on the disk. The databases need that space, also to revoke a user.
   - The user's unfinished uploads would need more than half of the space that other users' uploads leave. So a file larger than half of the free space is always refused.
-  - The user would exceed `--space-per-user`, which is off by default. It counts files and whole unfinished uploads, with 4096 bytes more for each than `list` shows. Lowering it deletes nothing. An upload whose outcome the server itself could not determine after a database failure can count twice until the same name is uploaded again or the server restarts.
+  - The user would exceed `--space-per-user`, which is off by default. It counts files and whole unfinished uploads, with 4096 bytes more for each than `list` shows. Lowering it deletes nothing. An upload whose outcome the server itself could not determine after a database failure can count twice until the next upload by anyone begins.
 - **Without `--space-per-user` one user can fill the disk** with real files, and there is no command to delete them.
 - Ctrl-C or SIGTERM stops accepting, drops incomplete transfers and finishes uploads that arrived completely. A second signal ends the process at once, which is safe for stored files.
 

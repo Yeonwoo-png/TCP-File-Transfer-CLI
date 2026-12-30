@@ -55,3 +55,7 @@ _Avoid_: Denied, failed login
 **Unknown outcome**:
 An upload whose publication the client can neither confirm nor rule out.
 _Avoid_: Failed upload
+
+**Uncertain upload**:
+An upload whose commit the server itself cannot yet confirm or rule out.
+_Avoid_: Unknown outcome, which is the client's view

@@ -304,7 +304,7 @@ struct Store::Core {
         std::string storage_id;
         std::uint64_t unwritten = 0;         // Disk space promised to this upload.
         std::optional<std::uint64_t> size{}; // The whole declared file, once it was promised.
-        bool uncertain = false;              // No upload owns it any more, only reconcile frees it.
+        bool uncertain = false; // No upload owns it any more, only settle_uncertain frees it.
     };
 
     Core(const std::filesystem::path& root, StoreHooks store_hooks,
@@ -324,8 +324,8 @@ struct Store::Core {
     void wrote(const Key& key, std::uint64_t count);
     void release(const Key& key);
     void keep_uncertain(const Key& key);
-    bool reconcile(const Key& key);
-    std::optional<bool> settled_commit(std::string_view revision_id);
+    bool is_recorded(std::string_view revision_id);
+    void settle_uncertain();
     std::optional<StoreError> commit(const Key& key, const Record& record);
     // Reports errno. Call it before anything else can change that.
     StoreError failed(std::string_view action, StoreError error = StoreError::failed) const {
@@ -527,22 +527,14 @@ std::optional<Record> Store::Core::find(std::string_view name_space, std::string
 
 std::optional<StoreError> Store::Core::reserve(const Key& key, const std::string& revision_id,
                                                const std::string& storage_id) {
-    for (;;) {
-        bool uncertain = false;
-        {
-            const std::scoped_lock guard(reservations_mutex);
-            const auto [place, added] =
-                reservations.try_emplace(key, Reservation{revision_id, storage_id});
-            if (added) {
-                return std::nullopt;
-            }
-            uncertain = place->second.uncertain;
-        }
-        if (!uncertain || !reconcile(key)) {
-            // A publisher may have committed without having released the name yet.
-            return find(key.first, key.second) ? StoreError::already_exists : StoreError::name_busy;
+    {
+        const std::scoped_lock guard(reservations_mutex);
+        if (reservations.try_emplace(key, Reservation{revision_id, storage_id}).second) {
+            return std::nullopt;
         }
     }
+    // A publisher may have committed without having released the name yet.
+    return find(key.first, key.second) ? StoreError::already_exists : StoreError::name_busy;
 }
 
 std::optional<StoreError> Store::Core::promise_space(const Key& key, std::uint64_t size) {
@@ -621,41 +613,42 @@ void Store::Core::keep_uncertain(const Key& key) {
     reservations.at(key).uncertain = true;
 }
 
-// Whether a commit that reported an error happened, or no value while that is unknown.
-// The caller holds the writer's mutex.
-std::optional<bool> Store::Core::settled_commit(std::string_view revision_id) {
-    try {
-        writer->settle();
-        Statement query(*writer, "SELECT 1 FROM objects WHERE revision_id = ?1");
-        return query.text(1, revision_id).step();
-    } catch (const std::exception& cause) {
-        failed("settle an uncertain publication", cause);
-        return std::nullopt;
-    }
+// The caller holds the writer's mutex, and has settled the database if a commit failed.
+bool Store::Core::is_recorded(std::string_view revision_id) {
+    Statement query(*writer, "SELECT 1 FROM objects WHERE revision_id = ?1");
+    return query.text(1, revision_id).step();
 }
 
-// Frees an uncertain name once its outcome is known. False while it is not.
-bool Store::Core::reconcile(const Key& key) {
-    // Only the holder of this mutex frees uncertain names.
-    const std::scoped_lock writer_guard(writer->mutex());
-    Reservation reservation;
-    {
+// Finds out what became of every uncertain upload and frees its name. Whatever the database
+// still cannot tell stays uncertain.
+void Store::Core::settle_uncertain() {
+    const auto uncertain = [this] {
+        std::vector<std::pair<Key, Reservation>> found;
         const std::scoped_lock guard(reservations_mutex);
-        const auto place = reservations.find(key);
-        if (place == reservations.end() || !place->second.uncertain) {
-            return true; // Another thread settled it while this one waited.
+        std::ranges::copy_if(reservations, std::back_inserter(found),
+                             [](const auto& entry) { return entry.second.uncertain; });
+        return found;
+    };
+    if (uncertain().empty()) {
+        return; // Without waiting for a publication.
+    }
+    // Only the holder of this mutex frees uncertain names, so look again.
+    const std::scoped_lock guard(writer->mutex());
+    const auto uploads = uncertain();
+    if (uploads.empty()) {
+        return;
+    }
+    try {
+        writer->settle(); // Decides every earlier commit at once.
+        for (const auto& [key, reservation] : uploads) {
+            if (!is_recorded(reservation.revision_id)) {
+                remove_object(reservation.storage_id);
+            }
+            release(key);
         }
-        reservation = place->second;
+    } catch (const std::exception& cause) {
+        failed("settle uncertain publications", cause);
     }
-    const auto committed = settled_commit(reservation.revision_id);
-    if (!committed) {
-        return false;
-    }
-    if (!*committed) {
-        remove_object(reservation.storage_id);
-    }
-    release(key);
-    return true;
 }
 
 std::optional<StoreError> Store::Core::commit(const Key& key, const Record& record) {
@@ -681,11 +674,14 @@ std::optional<StoreError> Store::Core::commit(const Key& key, const Record& reco
     }
     report(hooks.log, "commit a publication", sqlite3_errmsg(writer->handle()));
     writer->roll_back(); // Some errors leave the transaction open.
-    const auto committed = settled_commit(record.info.revision_id);
-    if (!committed) {
+    try {
+        writer->settle();
+        return is_recorded(record.info.revision_id) ? std::nullopt
+                                                    : std::optional(StoreError::failed);
+    } catch (const std::exception& cause) {
+        failed("settle an uncertain publication", cause);
         return StoreError::uncertain;
     }
-    return *committed ? std::nullopt : std::optional(StoreError::failed);
 }
 
 struct StagedUpload::State {
@@ -873,6 +869,7 @@ std::variant<StagedUpload, StoreError> Store::begin_upload(std::string_view name
     try {
         auto upload = std::make_unique<StagedUpload::State>(
             core_, Core::Key{std::string(name_space), request.filename});
+        core_->settle_uncertain();
         if (const auto error =
                 core_->reserve(upload->key, upload->revision_id, upload->storage_id)) {
             return *error;
