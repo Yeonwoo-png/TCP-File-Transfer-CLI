@@ -15,8 +15,10 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -32,12 +34,14 @@
 #include <openssl/ssl.h>
 
 // The linker sends the transport's socket calls here, so that a test can shorten, stall or
-// break them.
+// break them, and count how often a socket is closed.
 extern "C" {
 ssize_t __real_send(int socket, const void* bytes, size_t size, int flags);
 ssize_t __real_recv(int socket, void* buffer, size_t size, int flags);
 ssize_t __wrap_send(int socket, const void* bytes, size_t size, int flags);
 ssize_t __wrap_recv(int socket, void* buffer, size_t size, int flags);
+int __real_close(int descriptor);
+int __wrap_close(int descriptor);
 }
 
 namespace {
@@ -71,6 +75,13 @@ struct Shaped {
     ~Shaped() { shape = {}; }
 };
 
+// Counts how often the current thread closes one descriptor.
+thread_local int watched = -1;
+thread_local int closes = 0;
+
+// The next allocation of this many bytes by the current thread fails. Zero for none.
+thread_local std::size_t refused_size = 0;
+
 bool stutters() {
     shape.noise = shape.noise * 1'664'525 + 1'013'904'223;
     return shape.stutter && shape.noise >> 31 != 0;
@@ -102,6 +113,29 @@ ssize_t __wrap_recv(int socket, void* buffer, size_t size, int flags) {
         return -1;
     }
     return __real_recv(socket, buffer, std::min(size, shape.most), flags);
+}
+
+int __wrap_close(int descriptor) {
+    closes += descriptor == watched ? 1 : 0;
+    return __real_close(descriptor);
+}
+
+// Not inline, or GCC would take the parts of a matching pair for a mismatch.
+[[gnu::noinline]] void* operator new(std::size_t size) {
+    if (refused_size != 0 && size == refused_size) {
+        refused_size = 0;
+        throw std::bad_alloc();
+    }
+    if (void* memory = std::malloc(size > 0 ? size : 1)) {
+        return memory;
+    }
+    throw std::bad_alloc();
+}
+[[gnu::noinline]] void operator delete(void* memory) noexcept {
+    std::free(memory);
+}
+[[gnu::noinline]] void operator delete(void* memory, std::size_t) noexcept {
+    std::free(memory);
 }
 
 namespace {
@@ -348,6 +382,53 @@ void unverifiable_hosts_are_refused() {
         CHECK(!is_open(near));
         ::close(far);
     }
+}
+
+// Both take the socket even when they throw. A second close could hit somebody else's file.
+void every_socket_is_closed_once() {
+    const auto closes_of = [](int socket, const auto& use) {
+        watched = socket;
+        closes = 0;
+        use(socket);
+        watched = -1;
+        CHECK(!is_open(socket));
+        return closes;
+    };
+    const auto accept = [](int socket) { return world().server.accept(socket); };
+    const auto connect = [](int socket) { return world().client.connect(socket, "server.test"); };
+    const auto exercise = [&](const auto& create) {
+        const auto [used, first_peer] = connected_sockets();
+        CHECK(closes_of(used, [&](int socket) { CHECK(create(socket)->fd() == socket); }) == 1);
+
+        const auto [unallocated, second_peer] = connected_sockets();
+        CHECK(closes_of(unallocated, [&](int socket) {
+                  refused_size = sizeof(TlsTransport);
+                  bool refused = false;
+                  try {
+                      (void)create(socket);
+                  } catch (const std::bad_alloc&) {
+                      refused = true;
+                  }
+                  CHECK(refused && refused_size == 0);
+              }) == 1);
+
+        // Its flags cannot be changed, so the constructor fails when it already owns it.
+        const int fixed = open("/", O_PATH | O_CLOEXEC);
+        CHECK(fixed >= 0);
+        CHECK(closes_of(fixed, [&](int socket) {
+                  bool refused = false;
+                  try {
+                      (void)create(socket);
+                  } catch (const std::system_error&) {
+                      refused = true;
+                  }
+                  CHECK(refused);
+              }) == 1);
+        close(first_peer);
+        close(second_peer);
+    };
+    exercise(accept);
+    exercise(connect);
 }
 
 void the_system_store_is_the_default() {
@@ -899,6 +980,7 @@ int main(int argc, char** argv) {
         TEST(only_the_named_and_trusted_server_is_accepted),
         TEST(names_and_addresses_are_verified),
         TEST(unverifiable_hosts_are_refused),
+        TEST(every_socket_is_closed_once),
         TEST(the_system_store_is_the_default),
         TEST(unusable_files_are_refused),
         TEST(names_but_not_addresses_are_announced),

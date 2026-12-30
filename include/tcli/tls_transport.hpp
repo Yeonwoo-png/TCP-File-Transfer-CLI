@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 
+#include <tcli/file_descriptor.hpp>
 #include <tcli/transport.hpp>
 
 struct ssl_ctx_st;
@@ -15,7 +16,7 @@ namespace tcli {
 
 // What OpenSSL's socket callbacks work with.
 struct TlsSocket {
-    int fd;
+    FileDescriptor fd;
     int receives_left = 0; // In the current call.
 };
 
@@ -25,7 +26,7 @@ public:
     // Says goodbye to the peer unless a write is unfinished or the stream has failed.
     ~TlsTransport() override;
 
-    [[nodiscard]] int fd() const override { return socket_.fd; }
+    [[nodiscard]] int fd() const override { return socket_.fd.get(); }
     [[nodiscard]] IoStatus handshake() override;
     [[nodiscard]] IoResult read(std::span<std::byte> buffer) override;
     [[nodiscard]] IoResult write(std::span<const std::byte> bytes) override;
@@ -38,8 +39,7 @@ private:
     friend class TlsClient;
     friend class TlsServer;
 
-    explicit TlsTransport(int socket) : socket_{socket} {}
-    TlsTransport(int socket, ssl_ctx_st* context);
+    TlsTransport(FileDescriptor socket, ssl_ctx_st* context);
 
     void prepare_call();
     IoStatus status_of(int result);
@@ -47,7 +47,7 @@ private:
     struct Free {
         void operator()(ssl_st* ssl) const;
     };
-    TlsSocket socket_;
+    TlsSocket socket_; // Before ssl_, which uses it until it is destroyed.
     std::unique_ptr<ssl_st, Free> ssl_;
     bool write_unfinished_ = false;
     std::string_view failure_;

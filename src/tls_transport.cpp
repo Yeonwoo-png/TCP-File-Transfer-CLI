@@ -4,10 +4,10 @@
 #include <cerrno>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
 
 #include <fcntl.h>
 #include <sys/socket.h>
-#include <unistd.h>
 
 #include <openssl/bio.h>
 #include <openssl/err.h>
@@ -48,7 +48,7 @@ int send_bytes(BIO* bio, const char* bytes, std::size_t size, std::size_t* sent)
     BIO_clear_retry_flags(bio);
     ssize_t count;
     do {
-        count = ::send(socket_of(bio).fd, bytes, size, MSG_NOSIGNAL);
+        count = ::send(socket_of(bio).fd.get(), bytes, size, MSG_NOSIGNAL);
     } while (count < 0 && errno == EINTR);
     if (count < 0 && would_block()) {
         BIO_set_retry_write(bio);
@@ -68,7 +68,7 @@ int receive_bytes(BIO* bio, char* buffer, std::size_t size, std::size_t* receive
     --socket.receives_left;
     ssize_t count;
     do {
-        count = ::recv(socket.fd, buffer, size, 0);
+        count = ::recv(socket.fd.get(), buffer, size, 0);
     } while (count < 0 && errno == EINTR);
     if (count < 0 && would_block()) {
         BIO_set_retry_read(bio);
@@ -137,10 +137,10 @@ void TlsTransport::Free::operator()(ssl_st* ssl) const {
     SSL_free(ssl);
 }
 
-// Once the delegated constructor returns, the destructor closes the socket if this throws.
-TlsTransport::TlsTransport(int socket, ssl_ctx_st* context) : TlsTransport(socket) {
-    const int flags = fcntl(socket_.fd, F_GETFL);
-    if (flags < 0 || fcntl(socket_.fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+TlsTransport::TlsTransport(FileDescriptor socket, ssl_ctx_st* context)
+    : socket_{std::move(socket)} {
+    const int flags = fcntl(socket_.fd.get(), F_GETFL);
+    if (flags < 0 || fcntl(socket_.fd.get(), F_SETFL, flags | O_NONBLOCK) < 0) {
         throw std::system_error(errno, std::generic_category(), "nonblocking socket");
     }
     ERR_clear_error();
@@ -160,8 +160,6 @@ TlsTransport::~TlsTransport() {
         ERR_clear_error();
         (void)SSL_shutdown(ssl_.get()); // One attempt. A full socket must not delay closing.
     }
-    ssl_.reset();
-    ::close(socket_.fd);
 }
 
 // Before every handshake, read and write. Each of them can receive, because each can handshake.
@@ -240,7 +238,8 @@ TlsClient::TlsClient(const std::optional<std::filesystem::path>& ca_file)
 }
 
 std::unique_ptr<TlsTransport> TlsClient::connect(int socket, const std::string& host) const {
-    std::unique_ptr<TlsTransport> transport(new TlsTransport(socket, context_.get()));
+    FileDescriptor owned(socket); // Closes it if the allocation fails.
+    std::unique_ptr<TlsTransport> transport(new TlsTransport(std::move(owned), context_.get()));
     auto* ssl = transport->ssl_.get();
     // OpenSSL takes an empty host for "do not check" and ".example.com" for any subdomain.
     if (host.empty() || host.front() == '.' || host.find('\0') != std::string::npos) {
@@ -273,7 +272,8 @@ TlsServer::TlsServer(const std::filesystem::path& chain_file, const std::filesys
 }
 
 std::unique_ptr<TlsTransport> TlsServer::accept(int socket) const {
-    std::unique_ptr<TlsTransport> transport(new TlsTransport(socket, context_.get()));
+    FileDescriptor owned(socket); // Closes it if the allocation fails.
+    std::unique_ptr<TlsTransport> transport(new TlsTransport(std::move(owned), context_.get()));
     SSL_set_accept_state(transport->ssl_.get());
     return transport;
 }

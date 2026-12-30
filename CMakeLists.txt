@@ -124,8 +124,8 @@ if(BUILD_TESTING)
     add_executable(tls_tests tests/tls_tests.cpp tests/support/certificates.cpp)
     target_include_directories(tls_tests PRIVATE tests/support)
     target_link_libraries(tls_tests PRIVATE tcli_tls tcli_client tcli_sha256 OpenSSL::SSL Threads::Threads)
-    # The tests shorten, stall and break the transport's own socket calls.
-    target_link_options(tls_tests PRIVATE -Wl,--wrap=send,--wrap=recv)
+    # The tests shorten, stall and break the transport's own socket calls, and count its closes.
+    target_link_options(tls_tests PRIVATE -Wl,--wrap=send,--wrap=recv,--wrap=close)
     add_test(NAME tls_tests COMMAND tls_tests)
     set_tests_properties(tls_tests PROPERTIES TIMEOUT 60)
 
