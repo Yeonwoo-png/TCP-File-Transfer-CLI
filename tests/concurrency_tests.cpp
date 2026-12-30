@@ -617,19 +617,34 @@ void a_stalled_receiver_stops_at_two_buffers(std::size_t size) {
             }
         }
     };
+    // The kernel can take more long after it seemed full, for example when it delayed an
+    // acknowledgement. The server then refills its buffers, and must still have only two.
+    const auto refilled = [&](const ServerStats&) {
+        const auto bytes_held = held();
+        CHECK(bytes_held <= 2 * buffer);
+        return bytes_held > buffer && dispatch.taken(operation) == dispatch.accepted(operation);
+    };
     peer.write(frame(Ready{}));
-    server.await([&](const ServerStats&) {
-        return held() > buffer && dispatch.taken(operation) == dispatch.accepted(operation);
-    });
+    server.await(refilled);
     work_as_client(server, "bob");
     others = 2 * 2'500; // Read once by the client and once by the store.
-    CHECK(held() > buffer && held() <= 2 * buffer);
+    server.await(refilled);
     CHECK(disk_bytes_read - read_before - others < size / 2);
     CHECK(server.server().stats().payload_buffers == 2);
-    CHECK(server.server().stats().peak_payload_buffers == 4);
 
-    peer.expect_body(bytes);
+    // Stop in the middle of a refill. Everything else leaves, and nothing more is read.
+    dispatch.withhold(operation);
+    const auto start = peer.take(traffic.out - sent_before);
+    dispatch.await_withheld();
+    server.await([&](const ServerStats&) { return held() == buffer; });
+    CHECK(server.server().stats().payload_buffers == 2);
+    dispatch.deliver();
+    server.await(refilled);
+
+    CHECK(start + peer.take(size - start.size()) == bytes);
+    CHECK(peer.take(32) == digest_of(bytes));
     flush(peer);
+    CHECK(server.server().stats().peak_payload_buffers == 4);
     expect_nothing_left(server);
 }
 
