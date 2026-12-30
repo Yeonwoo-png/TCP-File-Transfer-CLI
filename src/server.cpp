@@ -45,24 +45,13 @@ void add(int epoll, int fd, std::uint64_t key) {
     checked_fd(::epoll_ctl(epoll, EPOLL_CTL_ADD, fd, &event), "epoll_ctl");
 }
 
-// The file data that a client has to move in one window.
-std::uint64_t progress_in(const Limits& limits) {
-    if (limits.transfer_timeout.count() <= 0 || limits.min_transfer_rate == 0) {
-        throw std::invalid_argument("server limits must be positive");
-    }
-    const auto window = static_cast<std::uint64_t>(limits.transfer_timeout.count());
-    if (limits.min_transfer_rate > UINT64_MAX / window) {
-        throw std::invalid_argument("the minimum transfer rate is too high");
-    }
-    return std::max<std::uint64_t>(limits.min_transfer_rate * window / 1'000, 1);
-}
-
 } // namespace
 
 Server::Loop::Connection::Connection(std::uint64_t number, std::string peer,
-                                     std::unique_ptr<Transport> stream, const Limits& limits)
+                                     std::unique_ptr<Transport> stream, const Limits& limits,
+                                     const Window& fresh)
     : id(number), address(std::move(peer)), transport(std::move(stream)),
-      conversation(Role::server), decoder(limits.max_file_size),
+      conversation(Role::server), decoder(limits.max_file_size), window(fresh),
       deadline(Clock::now() + limits.login_timeout) {}
 
 Server::Loop::Loop(int listening_socket, TransportFactory factory, Identities& users, Store& files,
@@ -71,7 +60,7 @@ Server::Loop::Loop(int listening_socket, TransportFactory factory, Identities& u
       stop_event(checked_fd(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC), "eventfd")),
       epoll(checked_fd(::epoll_create1(EPOLL_CLOEXEC), "epoll_create1")),
       transports(std::move(factory)), identities(users), store(files), limits(std::move(limit)),
-      log(std::move(sink)), min_progress(progress_in(limits)),
+      log(std::move(sink)), fresh_window(limits.transfer_timeout, limits.min_transfer_rate),
       // The user database answers one lookup at a time, so a second thread would only wait.
       identity_jobs(1, 1),
       storage_jobs(limits.workers, std::max<std::size_t>(limits.workers / 2, 1)), next_id(first_id),
@@ -80,8 +69,8 @@ Server::Loop::Loop(int listening_socket, TransportFactory factory, Identities& u
     if (!transports || limits.buffer_size == 0 || limits.transfers == 0 ||
         limits.transfers_per_user == 0 || limits.connections_per_address == 0 ||
         limits.connections == 0 || limits.login_timeout <= zero || limits.idle_timeout <= zero ||
-        limits.transfer_timeout <= zero || limits.revocation_sweep <= zero ||
-        limits.slow_job <= zero || limits.unanswered_limit <= zero) {
+        limits.revocation_sweep <= zero || limits.slow_job <= zero ||
+        limits.unanswered_limit <= zero) {
         throw std::invalid_argument("server limits must be positive");
     }
     const int flags = checked_fd(::fcntl(listener.get(), F_GETFL), "listening socket");
@@ -213,7 +202,8 @@ void Server::Loop::add_connection(int socket, const std::string& address) {
             return;
         }
         const auto id = next_id++;
-        auto connection = std::make_unique<Connection>(id, address, std::move(transport), limits);
+        auto connection =
+            std::make_unique<Connection>(id, address, std::move(transport), limits, fresh_window);
         accepted = connections.emplace(id, std::move(connection)).first->second.get();
     } catch (const std::exception& cause) {
         report(log, "set up a connection", cause.what());

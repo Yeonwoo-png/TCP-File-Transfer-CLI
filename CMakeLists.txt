@@ -52,7 +52,7 @@ target_compile_features(tcli_auth PUBLIC cxx_std_20)
 target_include_directories(tcli_auth PUBLIC include)
 target_link_libraries(tcli_auth PRIVATE tcli_sha256 SQLite3::SQLite3)
 
-add_library(tcli_server src/workers.cpp src/server.cpp src/server_session.cpp src/server_transfer.cpp)
+add_library(tcli_server src/workers.cpp src/window.cpp src/server.cpp src/server_session.cpp src/server_transfer.cpp)
 target_link_libraries(tcli_server PUBLIC tcli_store Threads::Threads)
 
 add_executable(tcli apps/tcli.cpp apps/connect.cpp)
@@ -75,6 +75,10 @@ if(BUILD_TESTING)
     target_link_libraries(failure_log_tests PRIVATE Threads::Threads)
     add_test(NAME failure_log_tests COMMAND failure_log_tests)
     set_tests_properties(failure_log_tests PROPERTIES TIMEOUT 60)
+
+    add_executable(window_tests tests/window_tests.cpp)
+    target_link_libraries(window_tests PRIVATE tcli_server)
+    add_test(NAME window_tests COMMAND window_tests)
 
     add_executable(workers_tests tests/workers_tests.cpp)
     target_link_libraries(workers_tests PRIVATE tcli_server)

@@ -5,6 +5,8 @@
 #include <tcli/server.hpp>
 #include <tcli/workers.hpp>
 
+#include "window.hpp"
+
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -128,7 +130,7 @@ struct Server::Loop {
 
     struct Connection {
         Connection(std::uint64_t number, std::string peer, std::unique_ptr<Transport> stream,
-                   const Limits& limits);
+                   const Limits& limits, const Window& fresh);
 
         std::uint64_t id;
         std::string address; // From peer_key.
@@ -146,10 +148,9 @@ struct Server::Loop {
         std::uint32_t watched = 0;
         Wait wait = Wait::login;
         Stage stage = Stage::none;
-        std::uint64_t moved = 0;       // File data in this window.
         std::uint64_t transferred = 0; // File data in the latest transfer.
-        Clock::duration window_left{}; // While the client waits for the server.
-        Clock::time_point deadline;
+        Window window;                 // Runs while the server waits for the client.
+        Clock::time_point deadline;    // Of whichever limit applies now.
     };
 
     Loop(int listening_socket, TransportFactory factory, Identities& users, Store& files,
@@ -247,7 +248,7 @@ struct Server::Loop {
     Store& store;
     const Limits limits;
     const Log log;
-    const std::uint64_t min_progress; // File data that earns the next window.
+    const Window fresh_window;
     // The only one that asks who a user is, so that neither slow storage nor a slow user
     // database holds up the other.
     Workers identity_jobs;

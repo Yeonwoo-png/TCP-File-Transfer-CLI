@@ -1473,7 +1473,7 @@ void slow_clients_time_out() {
     server.await_idle();
 }
 
-// 300 ms windows that need 300 bytes each.
+// 300 ms windows that need 300 bytes each. window_tests.cpp has the rules in detail.
 LoopbackOptions with_minimum_rate(Log log = {}) {
     LoopbackOptions options;
     options.limits.transfer_timeout = 300ms;
@@ -1501,8 +1501,13 @@ void a_dribbled_upload_times_out() {
     {
         Raw peer(server, "alice");
         (void)peer.start_upload("secret-name", 10'000);
-        const auto took = dribble_until_ended(peer);
-        CHECK(took > 200ms && took < 600ms);
+        const auto start = std::chrono::steady_clock::now();
+        do { // Twice the minimum rate, for longer than one window.
+            peer.write(std::string(200, 'x'));
+            std::this_thread::sleep_for(100ms);
+        } while (std::chrono::steady_clock::now() - start < 500ms);
+        CHECK(peer.silent()); // Still open, because the window was renewed.
+        CHECK(dribble_until_ended(peer) < 600ms);
     }
     server.await_idle(); // Its slot and its name are free again.
     const auto logged = lines.take();
@@ -1513,29 +1518,6 @@ void a_dribbled_upload_times_out() {
     CHECK(logged[0].find("alice") == std::string::npos);
     Raw again(server, "alice");
     (void)again.start_upload("secret-name", 1);
-}
-
-void a_fast_start_earns_no_credit() {
-    Loopback server(with_minimum_rate());
-    Raw peer(server, "alice");
-    (void)peer.start_upload("a", 100'000);
-    peer.write(pattern(50'000)); // Enough for 166 windows at the minimum rate.
-    CHECK(dribble_until_ended(peer) < 700ms);
-}
-
-void enough_progress_renews_the_window() {
-    Loopback server(with_minimum_rate());
-    Raw peer(server, "alice");
-    const auto bytes = pattern(4'000);
-    const auto revision = peer.start_upload("a", bytes.size());
-    const auto start = std::chrono::steady_clock::now();
-    for (std::size_t sent = 0; sent < bytes.size(); sent += 200) { // Twice the minimum rate.
-        peer.write(std::string_view(bytes).substr(sent, 200));
-        std::this_thread::sleep_for(100ms);
-    }
-    CHECK(std::chrono::steady_clock::now() - start > 3 * 300ms);
-    peer.write(digest_of(bytes));
-    CHECK(peer.expect() == Message{Success{revision}});
 }
 
 void a_dribbled_download_times_out() {
@@ -1644,7 +1626,7 @@ void an_unanswered_offer_is_reported() {
                                "download timed out: 0 bytes moved, the offer was not answered"}));
 }
 
-// Both buffers are full while the only worker is held. The window neither runs nor renews.
+// Both buffers are full while the only worker is held, for longer than a window.
 void a_server_wait_pauses_the_window() {
     auto options = with_minimum_rate();
     options.limits.workers = 1;
@@ -1662,16 +1644,6 @@ void a_server_wait_pauses_the_window() {
         peer.write("x" + digest_of(std::string(201, 'x')));
         CHECK(peer.expect() == Message{Success{revision}});
     }
-    Raw peer(server, "alice");
-    (void)peer.start_upload("b", 10'000);
-    std::this_thread::sleep_for(200ms); // Two thirds of the window.
-    {
-        const HeldWorkers held(server, 1);
-        peer.write(std::string(200, 'x')); // Less than a window needs.
-        std::this_thread::sleep_for(400ms);
-        test::held_storage.open();
-    }
-    CHECK(dribble_until_ended(peer) < 250ms); // Only the last third was left.
 }
 
 // Accepting
@@ -1982,8 +1954,6 @@ int main() {
 
     slow_clients_time_out();
     a_dribbled_upload_times_out();
-    a_fast_start_earns_no_credit();
-    enough_progress_renews_the_window();
     a_dribbled_download_times_out();
     a_reply_has_one_window();
     an_ending_session_finishes_its_reply(false);
